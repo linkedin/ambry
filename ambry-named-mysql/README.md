@@ -42,11 +42,13 @@ production settings. Check the client limit as well as MySQL and replication lim
 installed the triggers run on ordinary writes even with manifests disabled. A missing definer or missing privileges
 can break named PUT, TTL finalization and soft DELETE.
 
-**Before production DDL**, rehearse in staging with the proposed triggers, production MySQL version and roles, and the
-session isolation used by each production operation. Measure PUT and publication separately under representative load,
-first in isolation to establish each baseline, then together. Hold a PUT and a retirement open in turn; include
-unrelated accounts and neighboring keys. Compare each operation's latency, lock waits, timeouts and other errors with
-its own baseline. Do not start production DDL if either operation exceeds its rollout limits.
+**Before production DDL**, rehearse in staging using the production MySQL version, roles and session isolation for each
+operation. Run the same representative PUT workload in three states: before applying the migration, after installing the
+triggers with publication disabled, and alongside publication. Compare the first two runs to measure the migration's
+cost to ordinary PUTs; compare the last two to measure the additional cost of concurrent publication. After installing
+the triggers, also run publication alone as its baseline for the mixed run. In the mixed run, hold a PUT and a retirement
+open in turn; include unrelated accounts and neighboring keys. Record latency, lock waits, timeouts and other errors
+separately for each operation. Do not start production DDL if either operation exceeds its rollout limits.
 
 From `ambry-named-mysql/src/main/resources`, set `DB` to the approved writer's named-blob schema. Use separate mysql
 options files: `MYSQL_CNF` for schema DDL and `DEFINER_CNF` for the durable service account that will own the trigger.
