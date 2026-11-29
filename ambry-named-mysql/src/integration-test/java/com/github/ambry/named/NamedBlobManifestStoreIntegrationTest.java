@@ -91,9 +91,9 @@ public class NamedBlobManifestStoreIntegrationTest {
             before.seed(db);
           }
           install(ddl, "/NamedBlobManifestV1.ddl");
-          install(ddl, "/NamedBlobRetirementFenceV1.sql");
           install(ddl, "/NamedBlobManifestTupleGuardInsertV1.sql");
           install(ddl, "/NamedBlobManifestTupleGuardUpdateV1.sql");
+          install(ddl, "/NamedBlobRetirementFenceV1.sql");
         }
         try (MySqlNamedBlobDb named = namedDb(db)) {
           scenario.run(db, named);
@@ -568,10 +568,7 @@ public class NamedBlobManifestStoreIntegrationTest {
   }
 
   /**
-   * Deterministically proves non-contention rather than merely hoping two threads race: the first PUT's own AFTER
-   * INSERT trigger has already run and its transaction is deliberately left open (uncommitted) while a second PUT
-   * for an unrelated name is attempted. A bounded lock-wait timeout on the second connection turns a reintroduced
-   * cross-name gap lock into a prompt test failure instead of a hang.
+   * Holding the first PUT open tests PUT versus PUT; compatible gap locks do not rule out waits against publication.
    */
   @Test
   public void testConcurrentUnrelatedNamedPutsDoNotContendOnTheGuardTrigger() throws Exception {
@@ -604,13 +601,64 @@ public class NamedBlobManifestStoreIntegrationTest {
           insert.setLong(4, 1);
           insert.setBytes(5, rootB.toBytes());
           insert.setInt(6, NamedBlobState.READY.ordinal());
-          // This would fail with InnoDB lock wait timeout (1205) here if the AFTER trigger introduced cross-name
-          // contention: it only ever locks its own tuple, and only after the base row's own insert lock landed.
           assertEquals(1, insert.executeUpdate());
         }
         first.commit();
       }
     });
+  }
+
+  @Test
+  public void testHeldUnrelatedPutBlocksPublicationOnlyWithInsertGuard() throws Exception {
+    withDatabase((db, named) -> exerciseHeldPut(db, true));
+    withDatabase((db, named) -> exerciseHeldPut(db, false));
+  }
+
+  private static void exerciseHeldPut(DataSource db, boolean guardInstalled) throws Exception {
+    BlobId root = blob(BlobId.BlobDataType.METADATA);
+    insertNamed(db, 1, root, NamedBlobState.READY);
+    NamedBlobManifestStore.PreparedRetirement request = NamedBlobManifestStore.prepare(ACCOUNT, CONTAINER, NAME,
+        Collections.singletonMap(1L, new NamedBlobManifestStore.PendingVersion(root, 1,
+            Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator())));
+    try (Connection publisher = db.getConnection(); Connection writer = db.getConnection();
+        Statement setup = publisher.createStatement(); PreparedStatement put = writer.prepareStatement(
+            "INSERT INTO named_blobs_v2 (account_id,container_id,blob_name,version,blob_id,blob_state)"
+                + " VALUES (?,?,?,?,?,?)")) {
+      publisher.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+      writer.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+      if (!guardInstalled) {
+        setup.execute("DROP TRIGGER named_blob_manifest_tuple_guard_ins_v1");
+      }
+      setup.execute("SET SESSION innodb_lock_wait_timeout=2");
+      // Commit a separator so publication's named-table range does not reach the held PUT in ACCOUNT + 2.
+      put.setInt(1, ACCOUNT + 1);
+      put.setInt(2, CONTAINER);
+      put.setString(3, NAME);
+      put.setLong(4, 1);
+      put.setBytes(5, blob(BlobId.BlobDataType.METADATA).toBytes());
+      put.setInt(6, NamedBlobState.READY.ordinal());
+      assertEquals(1, put.executeUpdate());
+      writer.setAutoCommit(false);
+      put.setInt(1, ACCOUNT + 2);
+      assertEquals(1, put.executeUpdate());
+      publisher.setAutoCommit(false);
+      if (guardInstalled) {
+        try {
+          NamedBlobManifestStore.retire(publisher, request);
+          fail("Expected the held PUT's insert guard to block publication");
+        } catch (SQLException expected) {
+          assertEquals(expected.getMessage(), 1205, expected.getErrorCode());
+        }
+        publisher.rollback();
+        writer.commit();
+      }
+      NamedBlobManifestStore.retire(publisher, request);
+      publisher.commit();
+      if (!guardInstalled) {
+        writer.commit();
+      }
+    }
+    assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
   }
 
   /**
