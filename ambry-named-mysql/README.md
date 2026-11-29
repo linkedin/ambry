@@ -46,9 +46,11 @@ can break named PUT, TTL finalization and soft DELETE.
 operation. Run the same representative PUT workload in three states: before applying the migration, after installing the
 triggers with publication disabled, and alongside publication. Compare the first two runs to measure the migration's
 cost to ordinary PUTs; compare the last two to measure the additional cost of concurrent publication. After installing
-the triggers, also run publication alone as its baseline for the mixed run. In the mixed run, hold a PUT and a retirement
-open in turn; include unrelated accounts and neighboring keys. Record latency, lock waits, timeouts and other errors
-separately for each operation. Do not start production DDL if either operation exceeds its rollout limits.
+the triggers, also run publication alone as its baseline for the mixed run. Start each publication workload with
+equivalently seeded, unpublished named versions: replaying a committed request skips the manifest insert. Record
+latency, lock waits, timeouts and other errors separately for each operation. Do not start production DDL if either
+operation exceeds its rollout limits. Separately probe unrelated accounts and neighboring keys by holding a PUT and a
+retirement open in turn. Report these deliberate waits outside the representative workload measurements.
 
 From `ambry-named-mysql/src/main/resources`, set `DB` to the approved writer's named-blob schema. Use separate mysql
 options files: `MYSQL_CNF` for schema DDL and `DEFINER_CNF` for the durable service account that will own the trigger.
