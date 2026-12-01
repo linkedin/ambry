@@ -142,8 +142,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       long expires = now + TimeUnit.DAYS.toMillis(1);
       long fence = writer.put(NamedBlobRecord.forPut("account", "container", NAME, root.getID(), expires, 1),
           NamedBlobState.READY, false).get(10, TimeUnit.SECONDS).getInsertedRecord().getVersion();
-      retire(writer, Collections.singletonList(stage(writer, NAME, fence, root, 1,
-          Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator())));
+      retireOne(writer, fence, root, 1, Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator());
       // A lower-version insert after publication must not become the visible root.
       insertNamed(db, 6, blob(BlobId.BlobDataType.METADATA), NamedBlobState.READY);
       MockTime frontend = new MockTime(now - TimeUnit.SECONDS.toMillis(5));
@@ -545,9 +544,11 @@ public class NamedBlobManifestStoreIntegrationTest {
   public void testFenceAwarePutDuringPublication() throws Exception {
     withDatabase((db, named) -> {
       BlobId root = blob(BlobId.BlobDataType.METADATA);
-      insertNamed(db, 100, root, NamedBlobState.READY);
-      List<String> jobs = Collections.singletonList(stage(named, NAME, 100, root, 1,
-          Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()));
+      long retiringVersion = 100;
+      insertNamed(db, retiringVersion, root, NamedBlobState.READY);
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending = Collections.singletonMap(retiringVersion,
+          new NamedBlobManifestStore.PendingVersion(root, 1,
+              Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()));
       NamedBlobRecord lower = new NamedBlobRecord("account", "container", NAME, root.getID(), -1, 50);
       Properties props = new Properties();
       props.setProperty(MySqlNamedBlobDbConfig.HONOR_RETIREMENT_FENCE, "true");
@@ -559,7 +560,7 @@ public class NamedBlobManifestStoreIntegrationTest {
         rc.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         when(checkouts.getConnection()).thenReturn(rr, rc);
         publisher.setAutoCommit(false);
-        NamedBlobManifestStore.retire(publisher, ACCOUNT, CONTAINER, NAME, jobs);
+        NamedBlobManifestStore.retire(publisher, ACCOUNT, CONTAINER, NAME, pending);
         CompletableFuture<PutResult> waiting = writer.put(lower, NamedBlobState.READY, true);
         awaitCount(publisher, "SELECT COUNT(*) FROM performance_schema.data_lock_waits"
             + " WHERE BLOCKING_THREAD_ID=PS_CURRENT_THREAD_ID()", 1);
@@ -620,8 +621,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       physical.setUseConfigs("maxPerformance");
       BlobId root = blob(BlobId.BlobDataType.METADATA);
       insertNamed(db, 7, root, NamedBlobState.READY);
-      String job = stage(named, NAME, 7, root, 1,
-          Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator());
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
       sql(db, "CREATE TABLE eviction_sentinel (id INT PRIMARY KEY) ENGINE=InnoDB");
       Properties props = new Properties();
       props.setProperty(MySqlNamedBlobDbConfig.HONOR_RETIREMENT_FENCE, "true");
@@ -649,7 +649,7 @@ public class NamedBlobManifestStoreIntegrationTest {
             assertNotEquals(rejectedId, scalar(next, "SELECT CONNECTION_ID()"));
           }
         }
-        retire(named, Collections.singletonList(job));
+        retireOne(named, 7, root, 1, Collections.singletonList(child).iterator());
         try {
           writer.get("account", "container", NAME).get(10, TimeUnit.SECONDS);
           fail("A subsequent GET must not reuse a pre-retirement snapshot");
