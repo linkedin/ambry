@@ -238,7 +238,8 @@ public class FrontendConfig {
   public final boolean attachTrackingInfo;
 
   /**
-   * The various endpoints for signed URLs, in JSON string.
+   * The various endpoints for signed URLs, in JSON string. Any path prefix included in an endpoint URL must either be
+   * stripped before requests reach the frontend or be listed in {@code frontend.path.prefixes.to.remove}.
    */
   @Config(URL_SIGNER_ENDPOINTS)
   @Default(DEFAULT_ENDPOINTS_STRING)

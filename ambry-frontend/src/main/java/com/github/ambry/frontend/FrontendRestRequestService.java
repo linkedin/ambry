@@ -424,15 +424,12 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
             (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
         return;
       }
-      if (requestPath.matchesOperation(Operations.NAMED_BLOB)) {
+      String pathAfterPrefixes = requestPath.getPathAfterPrefixes();
+      if (RequestPath.matchesOperation(pathAfterPrefixes, Operations.NAMED_BLOB)) {
         throw new RestServiceException("POST is not a supported method for named blobs on /" + Operations.NAMED_BLOB,
             RestServiceErrorCode.NotAllowed, true, false, null);
       }
-      if (requestPath.getSubResource() != null) {
-        throw new RestServiceException("Unrecognized operation: " + requestPath.getPathAfterPrefixes(),
-            RestServiceErrorCode.BadRequest);
-      }
-      switch (requestPath.getOperationOrBlobId(true).toLowerCase(Locale.ROOT)) {
+      switch (normalizePostPath(pathAfterPrefixes)) {
         case "":
         case Operations.STITCH:
           postBlobHandler.handle(restRequest, restResponseChannel,
@@ -448,12 +445,25 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
               (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
           break;
         default:
-          throw new RestServiceException("Unrecognized operation: " + requestPath.getOperationOrBlobId(false),
+          throw new RestServiceException("Unrecognized operation: " + pathAfterPrefixes,
               RestServiceErrorCode.BadRequest);
       }
     };
     preProcessAndRouteRequest(restRequest, restResponseChannel, frontendMetrics.postPreProcessingMetrics,
         routingAction);
+  }
+
+  /**
+   * Normalizes a POST path (after prefix and cluster removal) for exact route matching by stripping a single leading
+   * slash, stripping a single trailing slash when a non-empty operation segment precedes it, and lowercasing.
+   */
+  private static String normalizePostPath(String pathAfterPrefixes) {
+    int start = pathAfterPrefixes.startsWith("/") ? 1 : 0;
+    int end = pathAfterPrefixes.length();
+    if (end - start > 1 && pathAfterPrefixes.endsWith("/")) {
+      end--;
+    }
+    return pathAfterPrefixes.substring(start, end).toLowerCase(Locale.ROOT);
   }
 
   @Override

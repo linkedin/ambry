@@ -602,6 +602,8 @@ public class FrontendRestRequestServiceTest {
         "/" + Operations.GET_SIGNED_URL,
         "/unknown",
         "http://localhost//",
+        "/media//",
+        "/" + Operations.STITCH + "//",
         "/" + Operations.STITCH + "/extra",
         "/" + Operations.STITCH + "/BlobInfo",
         "/" + Operations.ACCOUNTS + "/extra",
@@ -634,22 +636,26 @@ public class FrontendRestRequestServiceTest {
 
   /**
    * {@link RequestPath#parse} populates {@code operationOrBlobId} from {@code x-ambry-blob-id} when the URI path is
-   * {@code "/"}. Verify {@code POST /} with that header is rejected with 400 BadRequest rather than uploading a blob.
+   * {@code "/"}. Routing POST on {@code pathAfterPrefixes} ensures a stray {@code x-ambry-blob-id} header does not
+   * break valid {@code POST /} uploads.
    */
   @Test
-  public void testPostRootWithBlobIdHeaderReturnsBadRequestWithoutUpload() throws Exception {
+  public void testPostRootWithBlobIdHeaderStillUploads() throws Exception {
     int initialBlobCount = router.getActiveBlobs().size();
     RestRequest request = createPostUploadRequest("/", 16,
         Collections.singletonMap(RestUtils.Headers.BLOB_ID, referenceBlobIdStr));
 
-    verifyOperationFailure(request, RestServiceErrorCode.BadRequest);
-    assertEquals("No blob should be uploaded for POST / with x-ambry-blob-id header", initialBlobCount,
-        router.getActiveBlobs().size());
+    MockRestResponseChannel channel = new MockRestResponseChannel();
+    doOperation(request, channel);
+    assertEquals("Unexpected response status for POST / with x-ambry-blob-id header", ResponseStatus.Created,
+        channel.getStatus());
+    assertNotNull("Expected Location header", channel.getHeader(RestUtils.Headers.LOCATION));
+    assertEquals("Expected one uploaded blob", initialBlobCount + 1, router.getActiveBlobs().size());
   }
 
   /**
-   * Verify that legitimate direct-upload and stitch POST paths (with/without configured prefix or cluster name)
-   * continue to route to {@link PostBlobHandler} and write blobs.
+   * Verify that legitimate direct-upload and stitch POST paths (with/without configured prefix, cluster name, or
+   * trailing slash) continue to route to {@link PostBlobHandler} and write blobs.
    */
   @Test
   public void testValidPostUploadAndStitchPathsSucceed() throws Exception {
@@ -676,7 +682,13 @@ public class FrontendRestRequestServiceTest {
     byte[] stitchPayload =
         StitchRequestSerDe.toJson(Collections.singletonList(signedChunkId)).toString().getBytes(StandardCharsets.UTF_8);
 
-    String[] validStitchPaths = {"/" + Operations.STITCH, Operations.STITCH, "/media/" + Operations.STITCH};
+    String[] validStitchPaths = {
+        "/" + Operations.STITCH,
+        "/" + Operations.STITCH + "/",
+        Operations.STITCH,
+        "/media/" + Operations.STITCH,
+        "/media/" + Operations.STITCH + "/"
+    };
     for (String path : validStitchPaths) {
       int blobsBefore = router.getActiveBlobs().size();
       MockRestResponseChannel channel = new MockRestResponseChannel();
@@ -688,24 +700,60 @@ public class FrontendRestRequestServiceTest {
   }
 
   /**
-   * Verify {@code POST /accounts/containers} continues to route to {@link PostAccountsHandler} under exact path
-   * dispatch.
+   * Verify {@code POST /accounts}, {@code POST /accounts/containers}, and {@code POST /accounts/containers/datasets}
+   * accept an optional trailing slash and continue to route to their respective handlers.
    */
   @Test
-  public void testPostAccountsContainersPathRoutesToAccountsHandler() throws Exception {
-    Container newContainer =
-        new ContainerBuilder((short) -1, "postValidPathContainer", Container.ContainerStatus.ACTIVE, "test",
-            refAccount.getId()).build();
-    JSONObject headers = new JSONObject().put(RestUtils.Headers.TARGET_ACCOUNT_NAME, refAccount.getName());
-    List<ByteBuffer> body = new LinkedList<>();
-    body.add(ByteBuffer.wrap(AccountCollectionSerde.serializeContainersInJson(Collections.singleton(newContainer))));
-    body.add(null);
-    MockRestResponseChannel channel = new MockRestResponseChannel();
+  public void testPostAccountAndDatasetPathsWithTrailingSlashSucceed() throws Exception {
+    // POST /accounts/
+    Account accountToAdd = accountService.generateRandomAccount();
+    List<ByteBuffer> accountBody = new LinkedList<>();
+    accountBody.add(
+        ByteBuffer.wrap(AccountCollectionSerde.serializeAccountsInJson(Collections.singleton(accountToAdd), false)));
+    accountBody.add(null);
+    MockRestResponseChannel accountChannel = new MockRestResponseChannel();
+    doOperation(createRestRequest(RestMethod.POST, "/" + Operations.ACCOUNTS + "/", null, accountBody), accountChannel);
+    assertEquals("Unexpected response status for /accounts/", ResponseStatus.Ok, accountChannel.getStatus());
+    assertEquals("Account not created correctly for /accounts/", accountToAdd,
+        accountService.getAccountById(accountToAdd.getId()));
 
-    doOperation(createRestRequest(RestMethod.POST, "/" + Operations.ACCOUNTS_CONTAINERS, headers, body), channel);
-    assertEquals("Unexpected response status for /accounts/containers", ResponseStatus.Ok, channel.getStatus());
-    assertNotNull("Expected new container to be created",
-        accountService.getContainerByName(refAccount.getName(), "postValidPathContainer"));
+    // POST /accounts/containers and /accounts/containers/
+    String[] containerPaths = {"/" + Operations.ACCOUNTS_CONTAINERS, "/" + Operations.ACCOUNTS_CONTAINERS + "/"};
+    for (int i = 0; i < containerPaths.length; i++) {
+      String containerName = "postValidPathContainer" + i;
+      Container newContainer =
+          new ContainerBuilder((short) -1, containerName, Container.ContainerStatus.ACTIVE, "test",
+              refAccount.getId()).build();
+      JSONObject headers = new JSONObject().put(RestUtils.Headers.TARGET_ACCOUNT_NAME, refAccount.getName());
+      List<ByteBuffer> body = new LinkedList<>();
+      body.add(ByteBuffer.wrap(AccountCollectionSerde.serializeContainersInJson(Collections.singleton(newContainer))));
+      body.add(null);
+      MockRestResponseChannel channel = new MockRestResponseChannel();
+
+      doOperation(createRestRequest(RestMethod.POST, containerPaths[i], headers, body), channel);
+      assertEquals("Unexpected response status for " + containerPaths[i], ResponseStatus.Ok, channel.getStatus());
+      assertNotNull("Expected new container to be created for " + containerPaths[i],
+          accountService.getContainerByName(refAccount.getName(), containerName));
+    }
+
+    // POST /accounts/containers/datasets/
+    String datasetName = "postTrailingSlashDataset";
+    Dataset dataset =
+        new DatasetBuilder(refAccount.getName(), refContainer.getName(), datasetName).setVersionSchema(
+            Dataset.VersionSchema.MONOTONIC).build();
+    List<ByteBuffer> datasetBody = new LinkedList<>();
+    datasetBody.add(ByteBuffer.wrap(AccountCollectionSerde.serializeDatasetsInJson(dataset)));
+    datasetBody.add(null);
+    JSONObject datasetHeaders = new JSONObject().put(RestUtils.Headers.TARGET_ACCOUNT_NAME, refAccount.getName())
+        .put(RestUtils.Headers.TARGET_CONTAINER_NAME, refContainer.getName());
+    MockRestResponseChannel datasetChannel = new MockRestResponseChannel();
+    doOperation(
+        createRestRequest(RestMethod.POST, "/" + Operations.ACCOUNTS_CONTAINERS_DATASETS + "/", datasetHeaders,
+            datasetBody), datasetChannel);
+    assertEquals("Unexpected response status for /accounts/containers/datasets/", ResponseStatus.Ok,
+        datasetChannel.getStatus());
+    assertEquals("Dataset not created correctly for /accounts/containers/datasets/", dataset,
+        accountService.getDataset(refAccount.getName(), refContainer.getName(), datasetName));
   }
 
   private RestRequest createPostUploadRequest(String path, int payloadSize, Map<String, String> extraHeaders)
