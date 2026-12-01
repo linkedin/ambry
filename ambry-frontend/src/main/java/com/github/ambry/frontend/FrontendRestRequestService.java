@@ -52,6 +52,7 @@ import com.github.ambry.utils.ThrowingConsumer;
 import com.github.ambry.utils.Utils;
 import java.io.IOException;
 import java.util.GregorianCalendar;
+import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
@@ -418,22 +419,51 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
   @Override
   public void handlePost(RestRequest restRequest, RestResponseChannel restResponseChannel) {
     ThrowingConsumer<RequestPath> routingAction = requestPath -> {
-      if (requestPath.matchesOperation(ACCOUNTS_CONTAINERS_DATASETS)) {
-        postDatasetsHandler.handle(restRequest, restResponseChannel,
-            (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
-      } else if (requestPath.matchesOperation(Operations.ACCOUNTS)) {
-        postAccountsHandler.handle(restRequest, restResponseChannel,
-            (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
-      } else if (isS3Request(restRequest)) {
+      if (isS3Request(restRequest)) {
         s3PostHandler.handle(restRequest, restResponseChannel,
             (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
-      } else {
-        postBlobHandler.handle(restRequest, restResponseChannel,
-            (result, exception) -> submitResponse(restRequest, restResponseChannel, null, exception));
+        return;
+      }
+      String pathAfterPrefixes = requestPath.getPathAfterPrefixes();
+      if (RequestPath.matchesOperation(pathAfterPrefixes, Operations.NAMED_BLOB)) {
+        throw new RestServiceException("POST is not a supported method for named blobs on /" + Operations.NAMED_BLOB,
+            RestServiceErrorCode.NotAllowed, true, false, null);
+      }
+      switch (normalizePostPath(pathAfterPrefixes)) {
+        case "":
+        case Operations.STITCH:
+          postBlobHandler.handle(restRequest, restResponseChannel,
+              (result, exception) -> submitResponse(restRequest, restResponseChannel, null, exception));
+          break;
+        case Operations.ACCOUNTS:
+        case Operations.ACCOUNTS_CONTAINERS:
+          postAccountsHandler.handle(restRequest, restResponseChannel,
+              (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
+          break;
+        case Operations.ACCOUNTS_CONTAINERS_DATASETS:
+          postDatasetsHandler.handle(restRequest, restResponseChannel,
+              (result, exception) -> submitResponse(restRequest, restResponseChannel, result, exception));
+          break;
+        default:
+          throw new RestServiceException("Unrecognized operation: " + pathAfterPrefixes,
+              RestServiceErrorCode.BadRequest);
       }
     };
     preProcessAndRouteRequest(restRequest, restResponseChannel, frontendMetrics.postPreProcessingMetrics,
         routingAction);
+  }
+
+  /**
+   * Normalizes a POST path (after prefix and cluster removal) for exact route matching by stripping a single leading
+   * slash, stripping a single trailing slash when a non-empty operation segment precedes it, and lowercasing.
+   */
+  private static String normalizePostPath(String pathAfterPrefixes) {
+    int start = pathAfterPrefixes.startsWith("/") ? 1 : 0;
+    int end = pathAfterPrefixes.length();
+    if (end - start > 1 && pathAfterPrefixes.endsWith("/")) {
+      end--;
+    }
+    return pathAfterPrefixes.substring(start, end).toLowerCase(Locale.ROOT);
   }
 
   @Override
@@ -625,13 +655,6 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
       securityService.preProcessRequest(restRequest, FrontendUtils.buildCallback(preProcessingMetrics, r -> {
         RequestPath requestPath = RequestPath.parse(restRequest, frontendConfig.pathPrefixesToRemove, clusterName);
         restRequest.setArg(REQUEST_PATH, requestPath);
-
-        // Reject POST requests for non-S3 named blob requests, named blob uploads happen via PUT
-        if (restRequest.getRestMethod() == RestMethod.POST && requestPath.matchesOperation(Operations.NAMED_BLOB)
-            && !isS3Request(restRequest)) {
-          throw new RestServiceException("POST is not a supported method for named blobs on /" + Operations.NAMED_BLOB,
-              RestServiceErrorCode.NotAllowed, true, false, null);
-        }
 
         //NamedBlobPath.parse will validate the blobName length
         //PUT operations have the strictest validation since they control what enters the system.
