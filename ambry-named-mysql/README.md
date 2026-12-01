@@ -42,6 +42,16 @@ production settings. Check the client limit as well as MySQL and replication lim
 installed the triggers run on ordinary writes even with manifests disabled. A missing definer or missing privileges
 can break named PUT, TTL finalization and soft DELETE.
 
+**Before production DDL**, rehearse in staging using the production MySQL version, roles and session isolation for each
+operation. Run the same representative PUT workload in three states: before applying the migration, after installing the
+triggers with publication disabled, and alongside publication. Compare the first two runs to measure the migration's
+cost to ordinary PUTs; compare the last two to measure the additional cost of concurrent publication. After installing
+the triggers, also run publication alone as its baseline for the mixed run. Start each publication workload with
+equivalently seeded, unpublished named versions: replaying a committed request skips the manifest insert. Record
+latency, lock waits, timeouts and other errors separately for each operation. Do not start production DDL if either
+operation exceeds its rollout limits. Separately probe unrelated accounts and neighboring keys by holding a PUT and a
+retirement open in turn. Report these deliberate waits outside the representative workload measurements.
+
 From `ambry-named-mysql/src/main/resources`, set `DB` to the approved writer's named-blob schema. Use separate mysql
 options files: `MYSQL_CNF` for schema DDL and `DEFINER_CNF` for the durable service account that will own the trigger.
 The trigger file uses MySQL's implicit `DEFINER=CURRENT_USER`. Before installation, confirm the matched `user@host`
@@ -63,32 +73,46 @@ timeout for every retry. Do not use a table-copy fallback.
 mysql --defaults-file="$MYSQL_CNF" --database="$DB" --init-command='SET SESSION lock_wait_timeout=5' \
   < NamedBlobManifestV1.ddl
 mysql --defaults-file="$DEFINER_CNF" --database="$DB" --init-command='SET SESSION lock_wait_timeout=5' \
-  --delimiter='//' -e 'SOURCE NamedBlobRetirementFenceV1.sql'
-mysql --defaults-file="$DEFINER_CNF" --database="$DB" --init-command='SET SESSION lock_wait_timeout=5' \
   --delimiter='//' -e 'SOURCE NamedBlobManifestTupleGuardInsertV1.sql'
 mysql --defaults-file="$DEFINER_CNF" --database="$DB" --init-command='SET SESSION lock_wait_timeout=5' \
   --delimiter='//' -e 'SOURCE NamedBlobManifestTupleGuardUpdateV1.sql'
+mysql --defaults-file="$DEFINER_CNF" --database="$DB" -e 'SHOW CREATE TRIGGER named_blob_manifest_tuple_guard_ins_v1\G'
+mysql --defaults-file="$DEFINER_CNF" --database="$DB" -e 'SHOW CREATE TRIGGER named_blob_manifest_tuple_guard_upd_v1\G'
+```
+
+Compare both guard bodies with the shipped SQL and both definers with the approved service account before installing
+the fence. Install the fence last: the publisher checks its effect, but cannot detect a missing tuple guard.
+
+```sh
+mysql --defaults-file="$DEFINER_CNF" --database="$DB" --init-command='SET SESSION lock_wait_timeout=5' \
+  --delimiter='//' -e 'SOURCE NamedBlobRetirementFenceV1.sql'
 mysql --defaults-file="$DEFINER_CNF" --database="$DB" -e 'SHOW CREATE TRIGGER named_blob_retirement_fence_v1\G'
 ```
 
 The delimiter keeps each compound trigger intact in the mysql client; JDBC installers send each trigger file as
-one statement. Verify all three trigger bodies and definers. The tuple guards need locking-read privileges on
-`named_blob_manifests_v1`; rehearse using the deployed MySQL version and roles. Every insert checks the manifest
-primary key, even when no caller is enabled. Rehearse normal PUT concurrency and watch lock waits before rollout.
-On each writer, connect **as the application account** and smoke-test an unfenced update: in one transaction, insert
-an approved disposable named version, finalize its TTL using its exact primary key, verify one row changed to READY
-with `deleted_ts IS NULL`, and roll back. Verify the fixture row is absent afterward. Do not use a customer row. Stop
-on any error; a successful install by the DDL operator is not evidence that application writes still work.
+one statement. After installation, complete the [activation checklist](#migration-activation-checklist).
 
 **On any error or lost connection, do not rerun the file.** Each successful DDL statement has already committed.
 Wait for any in-flight DDL to finish. Inspect `SHOW CREATE TABLE` for the manifest table and `named_blobs_v2`, and
-`SHOW CREATE TRIGGER` if the trigger exists. Compare definitions in installation order: manifest table and composite
-primary key, fence column, ordered unfenced-version index, then trigger and definer. Stop on any conflicting
+`SHOW CREATE TRIGGER` for each installed trigger. Compare definitions in installation order: manifest table and composite
+primary key, fence column, ordered unfenced-version index, insert guard, update guard, then retirement fence. Keep
+publication disabled if the fence is already present without both guards. Stop on any conflicting
 definition. Fix the cause, resume at the first missing statement using the timeout above, and run only the missing
-steps in order. An index build can finish scanning the table and still time out waiting for its final metadata lock.
+steps in order. If the fence is missing, install any missing tuple guards, then verify **both** guard bodies and definers
+as on a fresh install before creating the fence. An index build can finish scanning the table and still time out waiting
+for its final metadata lock.
 If the column exists but the index does not, have the owners finish any long-running transactions holding the lock
-before retrying `ALTER TABLE ... ADD INDEX`; each retry rebuilds the index. Then install the trigger, recheck the
-definitions, and run the application smoke test.
+before retrying `ALTER TABLE ... ADD INDEX`; each retry rebuilds the index. After resuming, complete the same
+[activation checklist](#migration-activation-checklist).
+
+### Migration activation checklist
+
+- On every writer and promotion candidate, compare `SHOW CREATE TRIGGER` for both tuple guards and the retirement fence
+  with the shipped bodies and approved definer. Keep publication disabled on any mismatch. A successful retirement
+  does not verify either guard.
+- On each writer, connect **as the application account**. In one transaction insert an approved disposable named
+  version, finalize its TTL by exact primary key, verify one row changed to READY with `deleted_ts IS NULL`, and roll
+  back. Verify the fixture row is absent afterward. Never use a customer row; stop on any error.
 
 ## Before enabling a caller
 
