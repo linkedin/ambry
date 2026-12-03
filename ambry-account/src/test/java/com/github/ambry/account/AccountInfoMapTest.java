@@ -86,7 +86,9 @@ public class AccountInfoMapTest {
    */
   @Test(timeout = 20_000)
   public void testAddOrUpdateContainersLargeAccount() {
-    Account original = new AccountBuilder((short) 1, "account", Account.AccountStatus.ACTIVE).build();
+    Account original =
+        new AccountBuilder((short) 1, "account", Account.AccountStatus.ACTIVE).migrationConfigs(migrationConfigs)
+            .build();
     AccountInfoMap infoMap = new AccountInfoMap(Collections.singletonList(original));
     int numContainers = 30_000;
     List<Container> containers = new ArrayList<>(numContainers);
@@ -97,6 +99,7 @@ public class AccountInfoMapTest {
     infoMap.addOrUpdateContainers(containers);
     Account updated = infoMap.getAccountById(original.getId());
     assertEquals("All containers should be added", numContainers, updated.getAllContainers().size());
+    assertEquals("Migration configs should be preserved", migrationConfigs, updated.getMigrationConfigs());
     assertSame("Both indexes should reference the rebuilt account", updated,
         infoMap.getAccountByName(original.getName()));
   }
@@ -134,12 +137,24 @@ public class AccountInfoMapTest {
     assertSame(updated2, infoMap.getAccountByName("account2"));
   }
 
-  @Test(expected = IllegalArgumentException.class)
+  /**
+   * If any container's parent account is unknown, the whole batch is rejected and no account is changed.
+   */
+  @Test
   public void testAddOrUpdateContainersUnknownAccount() {
-    AccountInfoMap infoMap = new AccountInfoMap(
-        Collections.singletonList(new AccountBuilder((short) 1, "account", Account.AccountStatus.ACTIVE).build()));
-    infoMap.addOrUpdateContainers(Collections.singletonList(
-        new ContainerBuilder((short) 1, "container", Container.ContainerStatus.ACTIVE, "description", (short) 2)
-            .build()));
+    Account original = new AccountBuilder((short) 1, "account", Account.AccountStatus.ACTIVE).build();
+    AccountInfoMap infoMap = new AccountInfoMap(Collections.singletonList(original));
+    Container valid =
+        new ContainerBuilder((short) 1, "valid", Container.ContainerStatus.ACTIVE, "description", (short) 1).build();
+    Container orphan =
+        new ContainerBuilder((short) 1, "orphan", Container.ContainerStatus.ACTIVE, "description", (short) 2).build();
+    try {
+      infoMap.addOrUpdateContainers(Arrays.asList(valid, orphan));
+      fail("Should fail for a container whose parent account doesn't exist");
+    } catch (IllegalArgumentException e) {
+      // expected
+    }
+    assertSame("Account should be unchanged", original, infoMap.getAccountById((short) 1));
+    assertSame(original, infoMap.getAccountByName("account"));
   }
 }
