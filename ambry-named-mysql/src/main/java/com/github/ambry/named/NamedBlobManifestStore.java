@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
 import javax.sql.DataSource;
+import org.apache.commons.codec.binary.Hex;
 import com.github.ambry.commons.BlobId;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.store.StoreKey;
@@ -53,7 +54,12 @@ final class NamedBlobManifestStore {
   private static final String TABLE = "named_blob_manifests_v1";
   private static final String HEADER_COLUMNS =
       "account_id,container_id,blob_name,version,root_id,child_count,publication_key";
+  private static final String READ_HEADER_COLUMNS = "account_id,container_id,version,root_id,child_count";
   private static final String KEY = "account_id=? AND container_id=? AND blob_name=? AND version=?";
+  // Keep the indexed lookup, then rule out PAD SPACE aliases before decoding any header fields.
+  private static final String EXACT_READ_KEY =
+      "account_id=? AND container_id=? AND blob_name=CONVERT(UNHEX(?) USING utf8mb4) COLLATE utf8mb4_bin"
+          + " AND version=? AND CAST(blob_name AS BINARY)=UNHEX(?)";
 
   private final DataSource db;
 
@@ -139,15 +145,21 @@ final class NamedBlobManifestStore {
 
   private static void bindKey(PreparedStatement s, short account, short container, String name, long version)
       throws SQLException {
-    bindKey(s, account, container, name, version, 1);
+    s.setInt(1, account);
+    s.setInt(2, container);
+    s.setString(3, name);
+    s.setLong(4, version);
   }
 
-  private static void bindKey(PreparedStatement s, short account, short container, String name, long version, int at)
-      throws SQLException {
+  private static void bindExactReadKey(PreparedStatement s, short account, short container, String name, long version,
+      int at) throws SQLException {
+    // Send ASCII hex so the connection's client charset cannot transcode the name.
+    String utf8NameHex = Hex.encodeHexString(name.getBytes(StandardCharsets.UTF_8));
     s.setInt(at, account);
     s.setInt(at + 1, container);
-    s.setString(at + 2, name);
+    s.setString(at + 2, utf8NameHex);
     s.setLong(at + 3, version);
+    s.setString(at + 4, utf8NameHex);
   }
 
   static void checkManifestCount(List<Long> versions) {
@@ -421,16 +433,14 @@ final class NamedBlobManifestStore {
     final long version;
     final String root;
     final int count;
-    final byte[] publicationKey;
 
-    private Manifest(ResultSet r) throws SQLException {
+    private Manifest(ResultSet r, String exactName) throws SQLException {
       account = r.getShort(1);
       container = r.getShort(2);
-      name = r.getString(3);
-      version = r.getLong(4);
-      root = Base64.getUrlEncoder().withoutPadding().encodeToString(r.getBytes(5));
-      count = r.getInt(6);
-      publicationKey = r.getBytes(7);
+      name = exactName;
+      version = r.getLong(3);
+      root = Base64.getUrlEncoder().withoutPadding().encodeToString(r.getBytes(4));
+      count = r.getInt(5);
       if (count < 1 || count > MAX_CHILDREN) {
         throw new SQLDataException("Invalid manifest bounds: " + name + "/" + version);
       }
@@ -469,59 +479,100 @@ final class NamedBlobManifestStore {
    * row in this table is published by construction, so existence alone is sufficient.
    */
   Manifest getPublished(short account, short container, String name, long version) throws SQLException {
-    String sql = "SELECT " + HEADER_COLUMNS + " FROM " + TABLE + " WHERE " + KEY;
+    String sql = "SELECT " + READ_HEADER_COLUMNS + " FROM " + TABLE + " WHERE " + EXACT_READ_KEY;
     try (Connection c = db.getConnection()) {
       requireCommittedReads(c);
       try (PreparedStatement s = c.prepareStatement(sql)) {
-        bindKey(s, account, container, Objects.requireNonNull(name, "name"), version);
+        bindExactReadKey(s, account, container, Objects.requireNonNull(name, "name"), version, 1);
         try (ResultSet r = s.executeQuery()) {
           if (!r.next()) {
             return null;
           }
-          Manifest manifest = new Manifest(r);
-          // The named table's VARCHAR key uses a PAD SPACE collation.
-          return name.equals(manifest.name) ? manifest : null;
+          return new Manifest(r, name);
         }
       }
     }
   }
 
+  /** Verify one exact committed row and return its descriptor count, or null if no row matches. */
+  Integer readVerifiedCount(short account, short container, String name, long version) throws SQLException {
+    // Bound the bytes sent to JDBC using the count from the same row as the payload.
+    String sql = "SELECT " + READ_HEADER_COLUMNS + ",payload_hash,CASE WHEN child_count BETWEEN 1 AND "
+        + MAX_CHILDREN + " AND OCTET_LENGTH(payload) <= child_count * " + (MAX_ID_BYTES + 1)
+        + " THEN payload END AS bounded_payload FROM " + TABLE + " WHERE " + EXACT_READ_KEY;
+    Manifest manifest;
+    byte[] body;
+    byte[] payloadHash;
+    try (Connection c = db.getConnection()) {
+      requireCommittedReads(c);
+      try (PreparedStatement s = c.prepareStatement(sql)) {
+        bindExactReadKey(s, account, container, Objects.requireNonNull(name, "name"), version, 1);
+        try (ResultSet r = s.executeQuery()) {
+          if (!r.next()) {
+            return null;
+          }
+          manifest = new Manifest(r, name);
+          payloadHash = r.getBytes("payload_hash");
+          body = r.getBytes("bounded_payload");
+        }
+      }
+    }
+    validatePayload(manifest, body, payloadHash, null);
+    return manifest.count;
+  }
+
   /** Read the full ordered child list for one published manifest row; the caller owns any inspection progress. */
   List<String> read(Manifest m) throws SQLException {
     byte[] body;
+    byte[] payloadHash;
     try (Connection c = db.getConnection()) {
       requireCommittedReads(c);
-      try (PreparedStatement s = c.prepareStatement("SELECT payload,payload_hash FROM " + TABLE + " WHERE " + KEY)) {
-        bindKey(s, m.account, m.container, m.name, m.version);
+      // Do not fetch an oversized LONGBLOB from a malformed row into the JDBC client.
+      try (PreparedStatement s = c.prepareStatement(
+          "SELECT CASE WHEN OCTET_LENGTH(payload) <= ? THEN payload END,payload_hash FROM " + TABLE
+              + " WHERE " + EXACT_READ_KEY)) {
+        s.setInt(1, m.count * (MAX_ID_BYTES + 1));
+        bindExactReadKey(s, m.account, m.container, m.name, m.version, 2);
         try (ResultSet r = s.executeQuery()) {
           if (!r.next()) {
             throw new SQLDataException("Missing published manifest: " + m.name + "/" + m.version);
           }
-          byte[] payload = r.getBytes(1);
-          byte[] payloadHash = r.getBytes(2);
-          if (!MessageDigest.isEqual(payloadHash, hash(m.account, m.container, m.name, m.version, m.count, m.root,
-              payload))) {
-            throw new SQLDataException("Manifest checksum mismatch: " + m.name + "/" + m.version);
-          }
-          body = payload;
+          body = r.getBytes(1);
+          payloadHash = r.getBytes(2);
         }
       }
     }
-    ByteBuffer in = ByteBuffer.wrap(body);
     List<String> ids = new ArrayList<>(m.count);
+    validatePayload(m, body, payloadHash, ids);
+    return Collections.unmodifiableList(ids);
+  }
+
+  /** Pass a null list to validate framing without allocating encoded IDs. */
+  private static void validatePayload(Manifest m, byte[] body, byte[] payloadHash, List<String> ids)
+      throws SQLDataException {
+    if (body == null) {
+      throw new SQLDataException("Invalid published manifest length");
+    }
+    if (!MessageDigest.isEqual(payloadHash, hash(m.account, m.container, m.name, m.version, m.count, m.root, body))) {
+      throw new SQLDataException("Manifest checksum mismatch: " + m.name + "/" + m.version);
+    }
+    ByteBuffer in = ByteBuffer.wrap(body);
     for (int i = 0; i < m.count; i++) {
       int length = in.hasRemaining() ? Byte.toUnsignedInt(in.get()) : 0;
       if (length == 0 || length > MAX_ID_BYTES || length > in.remaining()) {
         throw new SQLDataException("Invalid published child descriptor");
       }
-      byte[] bytes = new byte[length];
-      in.get(bytes);
-      ids.add(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
+      if (ids == null) {
+        in.position(in.position() + length);
+      } else {
+        byte[] bytes = new byte[length];
+        in.get(bytes);
+        ids.add(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
+      }
     }
     if (in.hasRemaining()) {
       throw new SQLDataException("Trailing bytes on published manifest");
     }
-    return Collections.unmodifiableList(ids);
   }
 
   private static byte[] hash(short account, short container, String name, long version, int count, String root,

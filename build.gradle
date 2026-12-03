@@ -893,6 +893,7 @@ project(':ambry-named-mysql') {
         implementation project(':ambry-mysql')
         implementation project(':ambry-commons')
         implementation project(':ambry-utils')
+        implementation "com.fasterxml.jackson.core:jackson-core:$jacksonVersion"
         implementation "mysql:mysql-connector-java:$mysqlConnectorVersion"
         implementation "com.zaxxer:HikariCP:$hikariVersion"
         implementation "io.dropwizard.metrics:metrics-core:$metricsVersion"
