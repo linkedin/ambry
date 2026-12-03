@@ -8,7 +8,12 @@ import static org.junit.Assert.*;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.*;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.StringWriter;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -35,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.Test;
 import com.codahale.metrics.MetricRegistry;
 import com.github.ambry.account.Account;
@@ -73,6 +79,135 @@ public class NamedBlobManifestStoreIntegrationTest {
   @Test
   public void testDetachedRecoveryAcrossReplacement() throws Exception {
     withDatabase(NamedBlobManifestStoreIntegrationTest::exercise);
+  }
+
+  @Test
+  public void testInventoryVerifiesExactPublishedTuples() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      long exact = 9_007_199_254_740_993L;
+      BlobId original = blob(BlobId.BlobDataType.METADATA);
+      insertNamed(db, exact, original, NamedBlobState.READY);
+      retireOne(named, exact, original, 2, Arrays.asList(child, child).iterator());
+      BlobId next = blob(BlobId.BlobDataType.METADATA);
+      insertNamed(db, exact + 1, next, NamedBlobState.READY);
+      retireOne(named, exact + 1, next, 1, Collections.singletonList(child).iterator());
+      try (Connection c = db.getConnection(); PreparedStatement corrupt = c.prepareStatement(
+          "UPDATE named_blob_manifests_v1 SET payload=REPEAT(X'00',129) WHERE version=?")) {
+        corrupt.setLong(1, exact + 1);
+        assertEquals(1, corrupt.executeUpdate());
+      }
+      NamedBlobManifestStore store = new NamedBlobManifestStore(db);
+      expectDataError("Invalid published manifest length",
+          () -> store.read(store.getPublished(ACCOUNT, CONTAINER, NAME, exact + 1)));
+      expectDataError("Invalid published manifest length",
+          () -> store.readVerifiedCount(ACCOUNT, CONTAINER, NAME, exact + 1));
+
+      JSONArray tuples = new JSONArray();
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, NAME, Long.toString(exact))));
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, NAME + " ", Long.toString(exact))));
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, NAME, Long.toString(exact + 1))));
+      for (int i = 3; i < 32; i++) {
+        tuples.put(tuples.getJSONArray(0));
+      }
+      DataSource inventorySource = mock(DataSource.class);
+      when(inventorySource.getConnection()).thenAnswer(call -> db.getConnection());
+      String[] lines = inspectInventory(tuples, new NamedBlobManifestStore(inventorySource));
+      verify(inventorySource, times(tuples.length())).getConnection();
+      assertEquals(32, lines.length);
+      JSONObject verified = new JSONObject(lines[0]);
+      assertEquals(1, verified.getInt("input"));
+      assertEquals("verified", verified.getString("status"));
+      assertEquals(2, verified.getInt("recorded_child_count"));
+      JSONObject missing = new JSONObject(lines[1]);
+      assertEquals(2, missing.getInt("input"));
+      assertEquals("missing", missing.getString("status"));
+      assertFalse(missing.has("recorded_child_count"));
+      JSONObject invalid = new JSONObject(lines[2]);
+      assertEquals(3, invalid.getInt("input"));
+      assertEquals("invalid", invalid.getString("status"));
+      assertFalse(invalid.has("recorded_child_count"));
+      JSONObject last = new JSONObject(lines[31]);
+      assertEquals(32, last.getInt("input"));
+      assertEquals("verified", last.getString("status"));
+    });
+  }
+
+  @Test
+  public void testInventoryMatchesExactUnicodeNameWithLatin1Reader() throws Exception {
+    withDatabase((db, named) -> {
+      String name = NAME + "/\uD83D\uDE80";
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      for (long version = 1; version <= 2; version++) {
+        BlobId root = blob(BlobId.BlobDataType.METADATA);
+        insertNamed(db, name, version, root, NamedBlobState.READY);
+        retireOneNamed(named, name, version, root, 1, Collections.singletonList(child).iterator());
+      }
+      String schema;
+      try (Connection c = db.getConnection(); Statement s = c.createStatement()) {
+        schema = c.getCatalog();
+        assertEquals(1, s.executeUpdate("UPDATE named_blob_manifests_v1 SET child_count=0 WHERE version=2"));
+      }
+      MysqlDataSource latin1 = source(schema);
+      latin1.setCharacterEncoding("ISO-8859-1");
+      try (Connection c = latin1.getConnection(); Statement s = c.createStatement();
+          ResultSet state = s.executeQuery("SELECT @@character_set_client")) {
+        assertTrue(state.next());
+        assertEquals("latin1", state.getString(1));
+      }
+      JSONArray tuples = new JSONArray();
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, name, "1")));
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, name, "2")));
+      tuples.put(new JSONArray(Arrays.asList(ACCOUNT, CONTAINER, name + " ", "2")));
+      String[] lines = inspectInventory(tuples, new NamedBlobManifestStore(latin1));
+      assertEquals(3, lines.length);
+      assertEquals("verified", new JSONObject(lines[0]).getString("status"));
+      assertEquals("invalid", new JSONObject(lines[1]).getString("status"));
+      assertEquals("missing", new JSONObject(lines[2]).getString("status"));
+    });
+  }
+
+  @Test
+  public void testInventoryRejectsInvalidDescriptorFraming() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      long version = 1;
+      insertNamed(db, version, root, NamedBlobState.READY);
+      retireOne(named, version, root, 1, Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator());
+
+      byte[] name = NAME.getBytes(StandardCharsets.UTF_8);
+      byte[] hashHeader = ByteBuffer.allocate(2 * Short.BYTES + Long.BYTES + 2 * Integer.BYTES)
+          .putShort(ACCOUNT).putShort(CONTAINER).putLong(version).putInt(1).putInt(name.length).array();
+      NamedBlobManifestStore store = new NamedBlobManifestStore(db);
+      NamedBlobManifestStore.Manifest manifest = store.getPublished(ACCOUNT, CONTAINER, NAME, version);
+      // Recompute the checksum so only the malformed descriptor framing can reject these rows.
+      byte[][] payloads = {{2, 1}, {1, 1, 1}};
+      String[] errors = {"Invalid published child descriptor", "Trailing bytes on published manifest"};
+      for (int i = 0; i < payloads.length; i++) {
+        byte[] payload = payloads[i];
+        MessageDigest hash = MessageDigest.getInstance("SHA-256");
+        hash.update(hashHeader);
+        hash.update(name);
+        hash.update(root.getID().getBytes(StandardCharsets.US_ASCII));
+        hash.update((byte) 0);
+        try (Connection c = db.getConnection(); PreparedStatement corrupt = c.prepareStatement(
+            "UPDATE named_blob_manifests_v1 SET payload=?,payload_hash=? WHERE version=?")) {
+          corrupt.setBytes(1, payload);
+          corrupt.setBytes(2, hash.digest(payload));
+          corrupt.setLong(3, version);
+          assertEquals(1, corrupt.executeUpdate());
+        }
+        expectDataError(errors[i], () -> store.read(manifest));
+        expectDataError(errors[i], () -> store.readVerifiedCount(ACCOUNT, CONTAINER, NAME, version));
+      }
+    });
+  }
+
+  private static String[] inspectInventory(JSONArray tuples, NamedBlobManifestStore store) throws Exception {
+    StringWriter output = new StringWriter();
+    NamedBlobManifestInventory.inspect(new ByteArrayInputStream(tuples.toString().getBytes(StandardCharsets.UTF_8)),
+        store, output);
+    return output.toString().split("\\R");
   }
 
   private interface Scenario {

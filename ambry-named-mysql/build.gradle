@@ -1,1 +1,5 @@
 
+tasks.register('manifestInventory', JavaExec) {
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass.set('com.github.ambry.named.NamedBlobManifestInventory')
+}

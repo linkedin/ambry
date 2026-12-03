@@ -16,6 +16,44 @@ Configure the reader data source for `READ COMMITTED` or stronger on every check
 A pool shared with the publisher must use `REPEATABLE READ`; readers do not change its isolation. Distinct roots can
 reference the same child; finding its ID does not authorize deletion.
 
+## Inspecting recorded manifests
+
+The read-only inventory checks at most 32 supplied version tuples on one database, with one bounded manifest lookup
+per tuple. Each connection must use `READ COMMITTED` isolation or stronger. Give the command a private UTF-8 JSON file
+containing `[accountId, containerId, blobName, version]` arrays. Use decimal strings for versions to preserve all 64
+bits. For example:
+
+```json
+[[17, 4, "folder/example", "1234567890123456789"]]
+```
+
+Set `AMBRY_INVENTORY_JDBC_URL` to the approved, authoritative database's JDBC URL (include the database name and use
+`sslMode=VERIFY_IDENTITY` for remote connections), `AMBRY_INVENTORY_JDBC_USER` to an identity with SELECT access only,
+and `AMBRY_INVENTORY_JDBC_PASSWORD` only if required. Do not put credentials in the URL or on the command line. The
+command is verified against a local test fixture only. Using it against a TLS endpoint that requires a private CA or
+client certificate requires separate validation of the JDBC trust and key store setup.
+
+The JDBC `connectTimeout` and `socketTimeout` default to five seconds each. Connector/J URL properties with those names
+override the defaults (values are in milliseconds). They limit connection establishment and socket reads, respectively,
+not the duration of a query or the whole run.
+
+```sh
+./gradlew --quiet :ambry-named-mysql:manifestInventory \
+  --args='/path/to/private-tuples.json /path/to/new-report.jsonl'
+```
+
+The new report file contains JSON Lines keyed by one-based input position:
+
+- `verified`: the recorded row passed checksum and descriptor-framing checks. The recorded count includes duplicate
+  IDs. The command does not independently validate child IDs or check that chunks exist.
+- `missing`: no exact committed row was observed on the selected database.
+- `invalid`: the row failed validation.
+
+Exit zero means the report completed, even if it contains `invalid` rows. A nonzero exit indicates an incomplete run.
+If the run is interrupted, rerun the original input into a fresh report to preserve the input positions. The inventory
+reads no root or chunk data, changes no rows, discovers no additional versions, and says nothing about reachability or
+bytes safe to reclaim.
+
 ## Compatibility and limits
 
 These package-private methods have no frontend caller. They require one authoritative InnoDB writer for the name range,
