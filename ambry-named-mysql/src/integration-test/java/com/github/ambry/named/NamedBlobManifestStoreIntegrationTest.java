@@ -1370,7 +1370,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
       insertNamed(db, 1, root, NamedBlobState.READY);
       for (String option : Arrays.asList("autoReconnect", "autoReconnectForPools", "reconnectAtTxEnd")) {
-        MysqlDataSource unsafeSource = source(db.unwrap(MysqlDataSource.class).getDatabaseName());
+        MysqlDataSource unsafeSource = source(((MysqlDataSource) db).getDatabaseName());
         unsafeSource.setUrl(unsafeSource.getUrl() + "?" + option + "=true");
         try (MySqlNamedBlobDb unsafe = namedDb(unsafeSource);
             MySqlNamedBlobDb.Retirement retirement = unsafe.prepareRetirement("account", "container", NAME,
