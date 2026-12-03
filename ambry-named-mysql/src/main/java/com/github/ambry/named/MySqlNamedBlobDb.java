@@ -512,6 +512,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
     }
     if (!retirementSlot.tryAcquire()) {
+      metricsRecoder.retirementWriterBusyCount.inc();
       throw new RestServiceException("Named retirement already in progress", RestServiceErrorCode.ServiceUnavailable);
     }
     boolean prepared = false;
@@ -612,7 +613,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       try {
         return writer.runRetirementTransaction(transaction);
       } catch (Exception | Error e) {
-        writer.recordConnectionFailure(e);
+        writer.recordConnectionFailure(e, true);
         if (e instanceof SQLException) {
           metricsRecoder.namedBlobDBDeleteErrorCount.inc();
         }
@@ -867,11 +868,11 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
      * </ol>
      *
      * <p>The walk includes causes, chained SQL exceptions and suppressed cleanup failures.
-     * Connector/J can wrap a socket failure in a generic SQLException.
+     * For retirement only, also recognize socket failures wrapped in a generic SQLException.
      * SQLSTATE "40*" (transaction rollback), "57*" (operator intervention), and other
      * adjacent classes are intentionally NOT counted — those are not connection failures.
      */
-    private static boolean isConnectionFailure(Throwable t) {
+    private static boolean isConnectionFailure(Throwable t, boolean retirement) {
       if (t == null) {
         return false;
       }
@@ -884,7 +885,8 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           continue;
         }
         if (cur instanceof SQLNonTransientConnectionException || cur instanceof SQLTransientConnectionException
-            || cur instanceof SocketTimeoutException || cur instanceof SocketException || cur instanceof EOFException) {
+            || (retirement && (cur instanceof SocketTimeoutException || cur instanceof SocketException
+            || cur instanceof EOFException))) {
           return true;
         }
         if (cur instanceof SQLException) {
@@ -912,9 +914,9 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           connection -> transaction.run(container.getParentAccountId(), container.getId(), connection), callback);
     }
 
-    private void recordConnectionFailure(Throwable failure) {
-      if (isConnectionFailure(failure)) {
-        connectionFailureCount.inc();
+    private void recordConnectionFailure(Throwable failure, boolean retirement) {
+      if (isConnectionFailure(failure, retirement)) {
+        (retirement ? metrics.retirementConnectionFailureCount : connectionFailureCount).inc();
       }
     }
 
@@ -927,7 +929,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           try {
             result = runTransaction(autoCommit ? TransactionMode.AUTOCOMMIT : TransactionMode.EXPLICIT, transaction);
           } catch (Exception | Error e) {
-            recordConnectionFailure(e);
+            recordConnectionFailure(e, false);
             callback.onCompletion(null, e instanceof Exception ? (Exception) e : new IllegalStateException(e));
             return;
           }
@@ -992,7 +994,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
         discardConnection(connection, failure);
         throw failure;
       } catch (Exception | Error failure) {
-        if (retirement && isConnectionFailure(failure)) {
+        if (retirement && isConnectionFailure(failure, true)) {
           discardConnection(connection, failure);
           throw failure;
         }
@@ -1008,10 +1010,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             throw failure;
           }
         }
-        returnConnection(connection, autoCommit, timeoutToRestore, failure);
+        returnConnection(connection, mode, timeoutToRestore, failure);
         throw failure;
       }
-      returnConnection(connection, autoCommit, timeoutToRestore, null);
+      returnConnection(connection, mode, timeoutToRestore, null);
       return result;
     }
 
@@ -1038,11 +1040,11 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       }
     }
 
-    private void returnConnection(Connection connection, boolean autoCommit, int timeoutToRestore,
+    private void returnConnection(Connection connection, TransactionMode mode, int timeoutToRestore,
         Throwable operationFailure) {
       try {
         try {
-          if (!autoCommit) {
+          if (mode != TransactionMode.AUTOCOMMIT) {
             connection.setAutoCommit(true);
           }
           if (timeoutToRestore >= 0) {
@@ -1057,7 +1059,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       } catch (Exception | Error cleanupFailure) {
         metrics.connectionCloseErrorCount.inc();
         if (operationFailure == null) {
-          recordConnectionFailure(cleanupFailure);
+          recordConnectionFailure(cleanupFailure, mode == TransactionMode.RETIREMENT);
         } else if (operationFailure != cleanupFailure) {
           operationFailure.addSuppressed(cleanupFailure);
         }
