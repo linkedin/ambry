@@ -42,6 +42,8 @@ public class FrontendConfig {
   public static final String MAX_JSON_REQUEST_SIZE_BYTES_KEY = PREFIX + "max.json.request.size.bytes";
   public static final String ENABLE_UNDELETE = PREFIX + "enable.undelete";
   public static final String NAMED_BLOB_DB_FACTORY = PREFIX + "named.blob.db.factory";
+  public static final String NAMED_BLOB_RETIREMENT_NAMESPACE = PREFIX + "named.blob.retirement.namespace";
+  public static final String NAMED_BLOB_RETIREMENT_PAUSED = PREFIX + "named.blob.retirement.paused";
   public static final String CONTAINER_METRICS_EXCLUDED_ACCOUNTS = PREFIX + "container.metrics.excluded.accounts";
   public static final String CONTAINER_METRICS_AGGREGATED_ACCOUNTS = PREFIX + "container.metrics.aggregated.accounts";
   public static final String INVALID_ASCII_BLOB_NAME_CHARS = PREFIX + "invalid.ascii.blob.name.chars";
@@ -335,6 +337,16 @@ public class FrontendConfig {
   @Default("null")
   public final String namedBlobDbFactory;
 
+  /** One account/container for single-object named DELETE retirement. Empty disables it. */
+  @Config(NAMED_BLOB_RETIREMENT_NAMESPACE)
+  @Default("")
+  public final String namedBlobRetirementNamespace;
+
+  /** Reject named DELETE in the configured retirement namespace without restoring legacy DELETE. */
+  @Config(NAMED_BLOB_RETIREMENT_PAUSED)
+  @Default("false")
+  public final boolean namedBlobRetirementPaused;
+
   /**
    * The comma separated list of account names for which container metrics should not be generated.
    */
@@ -451,6 +463,14 @@ public class FrontendConfig {
     accountStatsStoreFactory =
         verifiableProperties.getString(ACCOUNT_STATS_STORE_FACTORY, DEFAULT_ACCOUNT_STATS_STORE_FACTORY);
     namedBlobDbFactory = verifiableProperties.getString(NAMED_BLOB_DB_FACTORY, null);
+    namedBlobRetirementNamespace = verifiableProperties.getString(NAMED_BLOB_RETIREMENT_NAMESPACE, "");
+    if (!namedBlobRetirementNamespace.isEmpty() && !namedBlobRetirementNamespace.matches("[^/]+/[^/]+")) {
+      throw new IllegalArgumentException(NAMED_BLOB_RETIREMENT_NAMESPACE + " must be empty or account/container");
+    }
+    namedBlobRetirementPaused = verifiableProperties.getBoolean(NAMED_BLOB_RETIREMENT_PAUSED, false);
+    if (namedBlobRetirementPaused && namedBlobRetirementNamespace.isEmpty()) {
+      throw new IllegalArgumentException(NAMED_BLOB_RETIREMENT_PAUSED + " requires " + NAMED_BLOB_RETIREMENT_NAMESPACE);
+    }
     containerMetricsExcludedAccounts =
         Utils.splitString(verifiableProperties.getString(CONTAINER_METRICS_EXCLUDED_ACCOUNTS, ""), ",");
     containerMetricsAggregatedAccounts =

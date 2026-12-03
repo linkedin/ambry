@@ -22,6 +22,7 @@ import com.codahale.metrics.MetricRegistry;
 import com.github.ambry.account.Account;
 import com.github.ambry.account.AccountService;
 import com.github.ambry.account.Container;
+import com.github.ambry.commons.BlobId;
 import com.github.ambry.commons.Callback;
 import com.github.ambry.commons.RetryExecutor;
 import com.github.ambry.commons.RetryPolicies;
@@ -33,6 +34,8 @@ import com.github.ambry.protocol.GetOption;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestServiceException;
+import com.github.ambry.store.StoreKey;
+import com.github.ambry.store.StoreKeyFactory;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
 import com.github.ambry.utils.Utils;
@@ -41,10 +44,14 @@ import com.mysql.cj.jdbc.ConnectionImpl;
 import com.mysql.cj.jdbc.JdbcConnection;
 import com.zaxxer.hikari.HikariDataSource;
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTransientConnectionException;
@@ -57,6 +64,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,8 +72,10 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.sql.DataSource;
@@ -84,6 +94,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   private static final Logger logger = LoggerFactory.getLogger(MySqlNamedBlobDb.class);
   private static final int MAX_NUMBER_OF_VERSIONS_IN_DELETE = 1000;
   private static final int VERSION_BASE = 100000;
+  private static final int RETIREMENT_READ_TIMEOUT_MS = 5_000;
 
   private final Time time;
   private static final String MULTI_VERSION_PLACE_HOLDER = "MULTI_VERSION_PLACE_HOLDER";
@@ -189,6 +200,8 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   private final Map<String, TransactionExecutor> transactionExecutors;
   private final MySqlNamedBlobDbConfig config;
   private final Metrics metricsRecoder;
+  // Reserve one worst-case encoded request (32 MiB), including while its caller decides whether to retry.
+  private final Semaphore retirementSlot = new Semaphore(1);
 
   MySqlNamedBlobDb(AccountService accountService, MySqlNamedBlobDbConfig config, DataSourceFactory dataSourceFactory,
       String localDatacenter, Metrics metricRecorder, Time time) {
@@ -467,45 +480,177 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   }
 
   /**
-   * Validate, publish and fence this exact set of named versions in one transaction. Never returns IDs for a
-   * router cascade. There is no separate staging step: a version's descriptors are supplied and consumed in the
-   * same call that retires it. Everything is validated and every iterator is fully consumed into an immutable
-   * {@link NamedBlobManifestStore.PreparedRetirement} synchronously, before this is handed to the background
-   * transaction thread: the thread never sees {@code pendingVersions} itself, so the caller mutating or clearing
-   * that map after this call returns cannot change what gets published.
+   * Admit and prepare one exact intent. The supplier must defer fetching descriptors until invoked. This blocks,
+   * as do the returned handle's methods; callers must run it off the event loop and close the handle on all paths.
    */
-  CompletableFuture<Void> retireWithManifests(String accountName, String containerName, String blobName,
-      Map<Long, NamedBlobManifestStore.PendingVersion> pendingVersions) {
+  Retirement prepareRetirement(String accountName, String containerName, String blobName,
+      Supplier<Map<Long, NamedBlobManifestStore.PendingVersion>> pendingVersions) throws RestServiceException,
+      SQLException {
+    if (config.enableHardDelete) {
+      throw new UnsupportedOperationException("Manifest retirement requires named soft delete");
+    }
     Account account = accountService.getAccountByName(accountName);
     if (account == null) {
-      CompletableFuture<Void> failed = new CompletableFuture<>();
-      failed.completeExceptionally(
-          new RestServiceException("Account not found: " + accountName, RestServiceErrorCode.NotFound));
-      return failed;
+      throw new RestServiceException("Account not found: " + accountName, RestServiceErrorCode.NotFound);
     }
     Container container = account.getContainerByName(containerName);
     if (container == null) {
-      CompletableFuture<Void> failed = new CompletableFuture<>();
-      failed.completeExceptionally(
-          new RestServiceException("Container not found: " + containerName, RestServiceErrorCode.NotFound));
-      return failed;
+      throw new RestServiceException("Container not found: " + containerName, RestServiceErrorCode.NotFound);
     }
-    NamedBlobManifestStore.PreparedRetirement prepared;
+    return prepareRetirement(container, blobName, writer -> pendingVersions.get());
+  }
+
+  @FunctionalInterface
+  private interface RetirementInput<E extends Exception> {
+    Map<Long, NamedBlobManifestStore.PendingVersion> load(TransactionExecutor writer) throws E;
+  }
+
+  private <E extends Exception> Retirement prepareRetirement(Container container, String blobName,
+      RetirementInput<E> input) throws RestServiceException, SQLException, E {
+    TransactionExecutor writer = transactionExecutors.get(localDatacenter);
+    if (writer == null || writer.executor.isShutdown()) {
+      throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
+    }
+    if (!retirementSlot.tryAcquire()) {
+      throw new RestServiceException("Named retirement already in progress", RestServiceErrorCode.ServiceUnavailable);
+    }
+    boolean prepared = false;
     try {
-      prepared = NamedBlobManifestStore.prepare((short) account.getId(), (short) container.getId(), blobName,
-          pendingVersions);
-    } catch (SQLException e) {
-      CompletableFuture<Void> failed = new CompletableFuture<>();
-      failed.completeExceptionally(e);
-      return failed;
-    }
-    return executeTransactionAsync(accountName, containerName, false, (ignoredAccount, ignoredContainer, connection) -> {
-      if (config.enableHardDelete) {
-        throw new UnsupportedOperationException("Manifest retirement requires named soft delete");
+      Retirement retirement = new Retirement(writer,
+          NamedBlobManifestStore.prepare(container.getParentAccountId(), container.getId(), blobName,
+              input.load(writer)));
+      prepared = true;
+      return retirement;
+    } finally {
+      if (!prepared) {
+        retirementSlot.release();
       }
-      NamedBlobManifestStore.retire(connection, prepared);
-      return null;
-    }, null, metricsRecoder.namedBlobDBDeleteErrorCount);
+    }
+  }
+
+  @Override
+  public void retire(Container container, String blobName, StoreKeyFactory keyFactory, RetirementLoader loader)
+      throws Exception {
+    if (!config.honorRetirementFence || config.enableHardDelete) {
+      throw new RestServiceException("Named retirement requires fence-aware soft delete",
+          RestServiceErrorCode.ServiceUnavailable);
+    }
+    short accountId = container.getParentAccountId();
+    short containerId = container.getId();
+    try (Retirement retirement = prepareRetirement(container, blobName, writer -> {
+      Map<Long, BlobId> roots = writer.runRetirementTransaction(
+          connection -> NamedBlobManifestStore.selectRoots(connection, accountId, containerId, blobName, keyFactory));
+      if (roots.isEmpty()) {
+        throw new RestServiceException("Named blob does not have a live version", RestServiceErrorCode.NotFound);
+      }
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending = new LinkedHashMap<>();
+      int remaining = NamedBlobManifestStore.MAX_CHILDREN;
+      for (Map.Entry<Long, BlobId> entry : roots.entrySet()) {
+        if (remaining == 0) {
+          throw new SQLDataException("Too many children for named retirement");
+        }
+        List<? extends StoreKey> children = loader.load(entry.getValue(), remaining);
+        if (children == null || children.isEmpty() || children.size() > remaining) {
+          throw new SQLDataException("Invalid child list for named retirement");
+        }
+        remaining -= children.size();
+        pending.put(entry.getKey(),
+            new NamedBlobManifestStore.PendingVersion(entry.getValue(), children.size(), children.iterator()));
+      }
+      return pending;
+    })) {
+      loader.checkPreparationDeadline();
+      try {
+        retirement.publish(loader::checkPreparationDeadline);
+      } catch (RetirementPreparationExpired expired) {
+        // The manifest transaction body was never entered, so there is no receipt to recover.
+        throw expired;
+      } catch (Exception publishFailure) {
+        // Never rediscover the name after a failed publish: it could already point to a replacement.
+        try {
+          if (retirement.isPublished()) {
+            return;
+          }
+        } catch (Exception confirmationFailure) {
+          if (publishFailure != confirmationFailure) {
+            publishFailure.addSuppressed(confirmationFailure);
+          }
+        }
+        throw new RestServiceException("Named retirement was not confirmed", publishFailure,
+            RestServiceErrorCode.ServiceUnavailable);
+      }
+    } catch (SQLDataException unsupported) {
+      throw new RestServiceException("Named blob history cannot be retired", unsupported, RestServiceErrorCode.Conflict);
+    }
+  }
+
+  @FunctionalInterface
+  private interface PreparationDeadline {
+    void check() throws RestServiceException;
+  }
+
+  private static final class RetirementPreparationExpired extends RestServiceException {
+    RetirementPreparationExpired(RestServiceException cause) {
+      super(cause.getMessage(), cause, cause.getErrorCode());
+    }
+  }
+
+  /** Owns the admission slot and the encoded bytes until close. Never queues a payload. */
+  final class Retirement implements AutoCloseable {
+    private final TransactionExecutor writer;
+    private NamedBlobManifestStore.PreparedRetirement prepared;
+
+    private Retirement(TransactionExecutor writer, NamedBlobManifestStore.PreparedRetirement prepared) {
+      this.writer = writer;
+      this.prepared = prepared;
+    }
+
+    void publish() throws Exception {
+      publish(() -> { });
+    }
+
+    private synchronized void publish(PreparationDeadline deadline) throws Exception {
+      run(connection -> {
+        try {
+          deadline.check();
+        } catch (RestServiceException expired) {
+          throw new RetirementPreparationExpired(expired);
+        }
+        NamedBlobManifestStore.retire(connection, prepared);
+        return null;
+      });
+    }
+
+    /** A negative result means "not observed"; only a positive exact receipt confirms publication. */
+    synchronized boolean isPublished() throws Exception {
+      return run(connection -> NamedBlobManifestStore.matchesReceipt(connection, prepared));
+    }
+
+    private <T> T run(TransactionGeneric<T> transaction) throws Exception {
+      if (prepared == null) {
+        throw new IllegalStateException("Named retirement is closed");
+      }
+      if (writer.executor.isShutdown()) {
+        throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
+      }
+      try {
+        return writer.runRetirementTransaction(transaction);
+      } catch (Exception | Error e) {
+        writer.recordConnectionFailure(e);
+        if (e instanceof SQLException) {
+          metricsRecoder.namedBlobDBDeleteErrorCount.inc();
+        }
+        throw e;
+      }
+    }
+
+    @Override
+    public synchronized void close() {
+      if (prepared != null) {
+        prepared = null;
+        retirementSlot.release();
+      }
+    }
   }
 
   @Override
@@ -735,7 +880,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     /**
      * Whether the given throwable represents a JDBC connection failure (vs. any other SQL error).
      *
-     * <p>Three independent positive signals, all spec-defined as connection-class:
+     * <p>Positive signals include:
      * <ol>
      *   <li>{@link SQLNonTransientConnectionException} — JDBC's non-transient connection-failure
      *       subclass; MySQL {@code CommunicationsException} extends this.</li>
@@ -746,6 +891,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
      * </ol>
      *
      * <p>The walk includes causes, chained SQL exceptions and suppressed cleanup failures.
+     * Connector/J can wrap a socket failure in a generic SQLException.
      * SQLSTATE "40*" (transaction rollback), "57*" (operator intervention), and other
      * adjacent classes are intentionally NOT counted — those are not connection failures.
      */
@@ -761,7 +907,8 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
         if (!seen.add(cur)) {
           continue;
         }
-        if (cur instanceof SQLNonTransientConnectionException || cur instanceof SQLTransientConnectionException) {
+        if (cur instanceof SQLNonTransientConnectionException || cur instanceof SQLTransientConnectionException
+            || cur instanceof SocketTimeoutException || cur instanceof SocketException || cur instanceof EOFException) {
           return true;
         }
         if (cur instanceof SQLException) {
@@ -789,6 +936,12 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           connection -> transaction.run(container.getParentAccountId(), container.getId(), connection), callback);
     }
 
+    private void recordConnectionFailure(Throwable failure) {
+      if (isConnectionFailure(failure)) {
+        connectionFailureCount.inc();
+      }
+    }
+
     <T> void executeTransactionGeneric(boolean autoCommit, TransactionGeneric<T> transaction, Callback<T> callback) {
       final long enqueueTimeMs = System.currentTimeMillis();
       try {
@@ -796,11 +949,9 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           enqueueWaitTimeInMs.update(System.currentTimeMillis() - enqueueTimeMs);
           T result;
           try {
-            result = runTransaction(autoCommit, transaction);
+            result = runTransaction(autoCommit ? TransactionMode.AUTOCOMMIT : TransactionMode.EXPLICIT, transaction);
           } catch (Exception | Error e) {
-            if (isConnectionFailure(e)) {
-              connectionFailureCount.inc();
-            }
+            recordConnectionFailure(e);
             callback.onCompletion(null, e instanceof Exception ? (Exception) e : new IllegalStateException(e));
             return;
           }
@@ -811,12 +962,50 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       }
     }
 
-    private <T> T runTransaction(boolean autoCommit, TransactionGeneric<T> transaction) throws Exception {
+    private enum TransactionMode {
+      AUTOCOMMIT, EXPLICIT, RETIREMENT
+    }
+
+    private <T> T runRetirementTransaction(TransactionGeneric<T> transaction) throws Exception {
+      return runTransaction(TransactionMode.RETIREMENT, transaction);
+    }
+
+    private <T> T runTransaction(TransactionMode mode, TransactionGeneric<T> transaction) throws Exception {
+      boolean autoCommit = mode == TransactionMode.AUTOCOMMIT;
+      boolean retirement = mode == TransactionMode.RETIREMENT;
       Connection connection = dataSource.getConnection();
+      int timeoutToRestore = -1;
+      if (retirement) {
+        try {
+          JdbcConnection driver = requireFixedRetirementSession(connection);
+          int originalTimeout = connection.getNetworkTimeout();
+          if (originalTimeout == 0 || originalTimeout > RETIREMENT_READ_TIMEOUT_MS) {
+            connection.setNetworkTimeout(Runnable::run, RETIREMENT_READ_TIMEOUT_MS);
+            timeoutToRestore = originalTimeout;
+          }
+          requireIdleRetirementSession(connection, driver);
+        } catch (Exception | Error failure) {
+          // This connection may contain someone else's transaction. Do not reset autocommit.
+          discardConnection(connection, failure);
+          throw failure;
+        }
+      }
       final T result;
       try {
         if (!autoCommit) {
           connection.setAutoCommit(false);
+        }
+        if (retirement) {
+          try (Statement check = connection.createStatement();
+              ResultSet settings = check.executeQuery("SELECT @@session.autocommit")) {
+            if (!settings.next() || settings.getBoolean(1)) {
+              throw new SQLException("Named retirement could not disable autocommit");
+            }
+          }
+          // A per-transaction override is not visible in @@session.transaction_isolation.
+          try (Statement statement = connection.createStatement()) {
+            statement.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+          }
         }
         result = transaction.run(connection);
         if (!autoCommit) {
@@ -827,6 +1016,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
         discardConnection(connection, failure);
         throw failure;
       } catch (Exception | Error failure) {
+        if (retirement && isConnectionFailure(failure)) {
+          discardConnection(connection, failure);
+          throw failure;
+        }
         if (!autoCommit) {
           try {
             connection.rollback();
@@ -839,31 +1032,56 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             throw failure;
           }
         }
-        returnConnection(connection, autoCommit, failure);
+        returnConnection(connection, autoCommit, timeoutToRestore, failure);
         throw failure;
       }
-      returnConnection(connection, autoCommit, null);
+      returnConnection(connection, autoCommit, timeoutToRestore, null);
       return result;
     }
 
-    private void returnConnection(Connection connection, boolean autoCommit, Throwable operationFailure) {
-      try {
-        if (!autoCommit) {
-          try {
-            connection.setAutoCommit(true);
-          } catch (Exception | Error resetFailure) {
-            // Hikari can recycle a connection even when a reset inside close() fails.
-            discardConnection(connection, resetFailure);
-            throw resetFailure;
+    private static JdbcConnection requireFixedRetirementSession(Connection connection) throws SQLException {
+      JdbcConnection driver = connection.unwrap(JdbcConnection.class);
+      if (!(driver instanceof ConnectionImpl) || driver.isProxySet()
+          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnect).getValue()
+          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnectForPools).getValue()
+          || driver.getPropertySet().getBooleanProperty(PropertyKey.reconnectAtTxEnd).getValue()) {
+        throw new SQLException("Named retirement requires a fixed physical MySQL session");
+      }
+      return driver;
+    }
+
+    private static void requireIdleRetirementSession(Connection connection, JdbcConnection driver) throws SQLException {
+      try (Statement check = connection.createStatement()) {
+        check.setFetchSize(0);
+        try (ResultSet settings = check.executeQuery("SELECT @@session.autocommit, @@session.transaction_isolation")) {
+          if (!settings.next() || !settings.getBoolean(1) || !"REPEATABLE-READ".equals(settings.getString(2))
+              || driver.getSession().getServerSession().inTransactionOnServer()) {
+            throw new SQLException("Named retirement requires an idle autocommit REPEATABLE READ session");
           }
+        }
+      }
+    }
+
+    private void returnConnection(Connection connection, boolean autoCommit, int timeoutToRestore,
+        Throwable operationFailure) {
+      try {
+        try {
+          if (!autoCommit) {
+            connection.setAutoCommit(true);
+          }
+          if (timeoutToRestore >= 0) {
+            connection.setNetworkTimeout(Runnable::run, timeoutToRestore);
+          }
+        } catch (Exception | Error resetFailure) {
+          // Hikari can recycle a connection even when a reset inside close() fails.
+          discardConnection(connection, resetFailure);
+          throw resetFailure;
         }
         connection.close();
       } catch (Exception | Error cleanupFailure) {
         metrics.connectionCloseErrorCount.inc();
         if (operationFailure == null) {
-          if (isConnectionFailure(cleanupFailure)) {
-            connectionFailureCount.inc();
-          }
+          recordConnectionFailure(cleanupFailure);
         } else if (operationFailure != cleanupFailure) {
           operationFailure.addSuppressed(cleanupFailure);
         }

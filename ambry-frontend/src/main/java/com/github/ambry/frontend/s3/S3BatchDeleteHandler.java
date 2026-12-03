@@ -47,7 +47,7 @@ import static com.github.ambry.frontend.s3.S3Constants.*;
 import static com.github.ambry.rest.RestUtils.*;
 
 public class S3BatchDeleteHandler extends S3BaseHandler<ReadableStreamChannel> {
-  private static DeleteBlobHandler deleteBlobHandler;
+  private final DeleteBlobHandler deleteBlobHandler;
   private final XmlMapper xmlMapper;
   private FrontendMetrics metrics;
   private static final Logger logger = LoggerFactory.getLogger(S3BatchDeleteHandler.class);
@@ -145,6 +145,7 @@ public class S3BatchDeleteHandler extends S3BaseHandler<ReadableStreamChannel> {
         WrappedRestRequest singleDeleteRequest = new WrappedRestRequest(restRequest);
         singleDeleteRequest.setArg(InternalKeys.REQUEST_PATH, newRequestPath);
         singleDeleteRequest.removeArg(BATCH_DELETE_QUERY_PARAM);
+        singleDeleteRequest.setArg(InternalKeys.S3_BATCH_DELETE_SUBREQUEST, true);
         NoOpResponseChannel noOpResponseChannel = new NoOpResponseChannel();
         CompletableFuture<Void> future = new CompletableFuture<>();
 

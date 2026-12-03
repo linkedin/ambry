@@ -18,6 +18,7 @@ import com.github.ambry.commons.Callback;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Future;
 
 
@@ -87,6 +88,16 @@ public interface RestResponseChannel extends AsyncWritableChannel {
    * @param exception if an error occurred, the cause of the error. Otherwise null.
    */
   public void onResponseComplete(Exception exception);
+
+  /**
+   * Opt in to tracking the terminal transport write before starting work that can produce a response. An error
+   * response completes successfully if written; an aborted or failed write completes exceptionally. Success means
+   * the transport accepted the final write, not that the client received it.
+   * @return the completion stage, or {@code null} if this channel does not support tracking for this request.
+   */
+  default CompletionStage<Void> trackResponseWriteCompletion() {
+    return null;
+  }
 
   /**
    * Sets the response status.

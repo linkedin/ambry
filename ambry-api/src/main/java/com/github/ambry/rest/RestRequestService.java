@@ -13,6 +13,8 @@
  */
 package com.github.ambry.rest;
 
+import java.util.concurrent.TimeUnit;
+
 /**
  * RestRequestService defines a service that handles {@link RestRequest}.
  * Typically, a RestRequestService is expected to receive requests and handle them as required and either send a
@@ -41,6 +43,18 @@ public interface RestRequestService {
    * Does shutdown tasks for the RestRequestService. When the function returns, shutdown is FULLY complete.
    */
   void shutdown();
+
+  /**
+   * Close named retirement admission and wait up to the supplied timeout for admitted requests to finish work that
+   * can still publish a retirement or recover its receipt, and to reach a terminal response write. A read-only
+   * descriptor operation can outlive its preparation deadline; its result can no longer lead to publication,
+   * so the drain does not wait for it. A drain timeout does not reopen admission or cancel work.
+   * @return whether the process drained; a successful drain does not confirm delivery to clients.
+   * @throws UnsupportedOperationException if the service does not implement retirement drain.
+   */
+  default boolean drainNamedBlobRetirement(long timeout, TimeUnit unit) throws InterruptedException {
+    throw new UnsupportedOperationException("Named retirement drain is unsupported");
+  }
 
   /**
    * Handles a GET operation.
