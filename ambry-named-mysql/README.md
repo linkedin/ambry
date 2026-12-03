@@ -35,8 +35,8 @@ reference the same child; finding its ID does not authorize deletion.
 
 ## Compatibility and limits
 
-These package-private methods have no frontend caller. They require one authoritative InnoDB writer for the name range,
-soft deletes, and `REPEATABLE READ` during publication. They do not coordinate independent active-active writers.
+Retirement requires one authoritative InnoDB writer for the name range, soft deletes, and `REPEATABLE READ` during
+publication. It does not coordinate independent active-active writers.
 Publication locks the indexed range of unfenced versions, including the gap for new inserts. Every live version needs a
 matching manifest and must be READY. An elapsed legacy tombstone or expiry needs no manifest: the same transaction
 preserves its timestamp and fences it against TTL finalization, without publishing cleanup work for it. Fenced rows no
@@ -135,10 +135,49 @@ before retrying `ALTER TABLE ... ADD INDEX`; each retry rebuilds the index. Afte
   version, finalize its TTL by exact primary key, verify one row changed to READY with `deleted_ts IS NULL`, and roll
   back. Verify the fixture row is absent afterward. Never use a customer row; stop on any error.
 
-## Before enabling a caller
+## Single-object named DELETE
+
+`frontend.named.blob.retirement.namespace` defaults to empty. If set to one `account/container`, authorized native and
+S3 single-object named DELETEs for that namespace use retirement instead of the legacy named and router DELETEs. The
+writer refuses publication unless `mysql.named.blob.honor.retirement.fence` is enabled. Batch, dataset, and S3
+`versionId` DELETEs are rejected for the selected namespace; multipart aborts and raw-ID DELETEs do not use this path.
+
+The frontend uses one worker with no queue. Under the DB's admission permit, it selects exact live versions from the
+local writer, closes the selection transaction, and fetches only their root metadata by ID. The router bypasses its
+negative cache and checks the remaining child budget before allocating the decoded list. Publication rechecks the full
+name range under lock. If the commit reply is lost, the same request checks only its exact receipt. A missing or
+unreadable receipt returns an error, not success.
+
+### Pausing named DELETE
+
+Keep `frontend.named.blob.retirement.namespace` set and set `frontend.named.blob.retirement.paused=true` on each serving
+frontend. The pause defaults to `false` and is read at startup. A frontend configured to pause without a namespace fails
+to start. A paused frontend rejects authorized single-object named DELETEs in that namespace with HTTP 405 before
+selecting roots, publishing a manifest, or invoking legacy DELETE. Nonmatching namespaces are unchanged. Clearing the
+namespace restores legacy physical DELETE; it is not a pause mechanism. The pause does not change fence-aware serving or
+cleaner exclusions.
+
+The startup pause does not drain an existing frontend: the worker has no shared preparation deadline, and shutdown
+does not wait for it. Before enabling publication, provide and rehearse a per-process drain signal that counts admitted
+retirements until publication and any receipt recovery finish. An HTTP 405 from a replacement frontend proves only that
+the replacement is rejecting new DELETEs.
+
+Block incoming named DELETEs for the namespace during the rollout. Before restarting each frontend, confirm that no
+previously forwarded DELETE can still reach admission, then verify a fresh zero in-flight reading from that process.
+Keep the writer available while work drains. If the drain cannot be verified, keep ingress blocked and do not restart
+the frontend as part of the pause rollout.
+
+Before lifting the block, confirm every serving frontend returns 405 for native and S3 DELETE of a disposable live name
+without changing the name or its manifest rows. Verify fence-aware reads and cleaner exclusion remain in effect. Resume
+by setting `frontend.named.blob.retirement.paused=false` with the same namespace only after the remaining activation
+gates are met. Direct DELETE callers still need the separate gate below.
+
+## Before enabling publication
 
 The database operations alone are not safe to activate. In addition to the DELETE and cleaner gates below:
 
+- Rehearse the pause above. Verify that clients and intermediaries will not automatically replay ambiguous DELETEs:
+  a new HTTP request may target a replacement.
 - After verifying the migration on every read endpoint, enable `mysql.named.blob.honor.retirement.fence` on every
   frontend before publishing any retirements. It defaults to `false`, so readers can run against the original schema.
   When enabled, ordinary and include-expired GET return `Deleted` for a fenced version even if the frontend clock is
@@ -183,8 +222,9 @@ The database operations alone are not safe to activate. In addition to the DELET
 - Admit only namespaces that will stay within the version limit **with cleanup excluded**. PUT keeps older versions:
   an initial permanent PUT and 32 overwrites can leave 33 unfenced rows. Even below the limit, a live non-composite
   version cannot supply a composite manifest. Restrict writes accordingly or reconcile history safely first.
-- Give the worker indexed discovery of committed publications or durably record the exact tuples before retirement.
-  A process-local list is lost on restart; a saved tuple is actionable only after publication.
+- Before enabling reclamation, give the worker indexed discovery of committed publications or durably record the
+  exact tuples before retirement. A process-local list is lost on restart; a saved tuple is actionable only after
+  publication.
 
 Before publishing the first manifest, route all frontend and direct named DELETE callers away from legacy DELETE for the
 enabled namespace, or reject those requests. Also exclude its account or container from `NamedBlobsCleanupRunner` on
@@ -192,9 +232,9 @@ every runner, for both stale cleanup and purge. Drain in-flight requests, cleane
 router deletes. Either path can send a root to the router, which can eagerly delete shared children. If the exclusion
 cannot be guaranteed (for example, the runner cannot resolve the account), keep the cleaner stopped.
 
-On rollback, disable publication but retain fence-aware reads, the DELETE gate, cleaner exclusion, database fence,
+On rollback, pause publication but retain fence-aware reads, the DELETE gate, cleaner exclusion, database fence,
 index, and published evidence. Do not send affected traffic or cleaner work to an old binary that cannot honor those
 gates.
 
-This store does not retire raw parent IDs, establish exclusive ownership of chunks, schedule cleanup, or reclaim space.
-Those steps and an ownership policy are required before wiring the public DELETE path.
+This path does not retire raw parent IDs, establish exclusive ownership of chunks, schedule cleanup, or reclaim space.
+Those are separate prerequisites for reclamation.

@@ -4,6 +4,7 @@
  */
 package com.github.ambry.named;
 
+import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +30,7 @@ import javax.sql.DataSource;
 import com.github.ambry.commons.BlobId;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.store.StoreKey;
+import com.github.ambry.store.StoreKeyFactory;
 
 /**
  * Detached evidence for one immutable root at one named version. A row in {@code named_blob_manifests_v1} exists
@@ -48,17 +50,65 @@ final class NamedBlobManifestStore {
   // Length-prefixed child descriptors: an unsigned length byte followed by 1..127 blob ID bytes, repeated for every
   // declared child. The maximum encoded body is 32 MiB before driver and protocol overhead.
   private static final int MAX_ID_BYTES = 127;
-  private static final int MAX_CHILDREN = 262144;
+  static final int MAX_CHILDREN = 262144;
   private static final int MAX_VERSIONS = 32;
   private static final String TABLE = "named_blob_manifests_v1";
   private static final String HEADER_COLUMNS =
       "account_id,container_id,blob_name,version,root_id,child_count,publication_key";
   private static final String KEY = "account_id=? AND container_id=? AND blob_name=? AND version=?";
+  private static final String SELECT_UNFENCED = "SELECT blob_name,version,blob_id,blob_state,"
+      + "(deleted_ts IS NOT NULL AND deleted_ts<=UTC_TIMESTAMP(6)) FROM named_blobs_v2"
+      + " FORCE INDEX (named_blob_unfenced_versions) WHERE account_id=? AND container_id=? AND blob_name=?"
+      + " AND retirement_fenced=FALSE ORDER BY version LIMIT ?";
 
   private final DataSource db;
 
   NamedBlobManifestStore(DataSource db) {
     this.db = Objects.requireNonNull(db, "db");
+  }
+
+  /** Read the same bounded range publication will validate under lock, without holding locks during router IO. */
+  static Map<Long, BlobId> selectRoots(Connection c, short account, short container, String name,
+      StoreKeyFactory keyFactory) throws SQLException, IOException {
+    Map<Long, BlobId> roots = new LinkedHashMap<>();
+    try (PreparedStatement s = c.prepareStatement(SELECT_UNFENCED)) {
+      bindUnfenced(s, account, container, name);
+      try (ResultSet r = s.executeQuery()) {
+        int rows = 0;
+        while (r.next()) {
+          if (++rows > MAX_VERSIONS || !name.equals(r.getString(1))) {
+            throw new SQLDataException("Unsupported named version range");
+          }
+          if (r.getBoolean(5)) {
+            continue;
+          }
+          byte[] bytes = r.getBytes(3);
+          if (r.getInt(4) != NamedBlobState.READY.ordinal() || bytes == null || bytes.length == 0) {
+            throw new SQLDataException("Ineligible named version");
+          }
+          StoreKey key = keyFactory.getStoreKey(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
+          if (!(key instanceof BlobId) || !Arrays.equals(bytes, key.toBytes())
+              || !isCompositeRoot((BlobId) key, account, container)) {
+            throw new SQLDataException("Unsupported named composite capture");
+          }
+          roots.put(r.getLong(2), (BlobId) key);
+        }
+      }
+    }
+    return roots;
+  }
+
+  private static void bindUnfenced(PreparedStatement s, short account, short container, String name)
+      throws SQLException {
+    s.setInt(1, account);
+    s.setInt(2, container);
+    s.setString(3, name);
+    s.setInt(4, MAX_VERSIONS + 1);
+  }
+
+  private static boolean isCompositeRoot(BlobId root, short account, short container) {
+    return root.sizeInBytes() >= 1 && root.sizeInBytes() <= 50 && root.getAccountId() == account
+        && root.getContainerId() == container && root.getBlobDataType() == BlobId.BlobDataType.METADATA;
   }
 
   private static void requireCommittedReads(Connection c) throws SQLException {
@@ -177,9 +227,7 @@ final class NamedBlobManifestStore {
     long totalDeclared = 0;
     for (PendingVersion p : captured.values()) {
       BlobId root = p.root;
-      if (p.expected < 1 || p.expected > MAX_CHILDREN || root.sizeInBytes() < 1 || root.sizeInBytes() > 50
-          || root.getAccountId() != account || root.getContainerId() != container
-          || root.getBlobDataType() != BlobId.BlobDataType.METADATA) {
+      if (p.expected < 1 || p.expected > MAX_CHILDREN || !isCompositeRoot(root, account, container)) {
         throw new SQLDataException("Unsupported named composite capture");
       }
       totalDeclared += p.expected;
@@ -222,14 +270,8 @@ final class NamedBlobManifestStore {
     // the unfenced range -- but never blocks a version that is already published, since that is already-settled
     // history regardless of what else now sits above it.
     boolean unrequestedLiveVersion = false;
-    try (PreparedStatement s = c.prepareStatement("SELECT blob_name,version,blob_id,blob_state,"
-        + "(deleted_ts IS NOT NULL AND deleted_ts<=UTC_TIMESTAMP(6)) FROM named_blobs_v2"
-        + " FORCE INDEX (named_blob_unfenced_versions) WHERE account_id=? AND container_id=? AND blob_name=?"
-        + " AND retirement_fenced=FALSE ORDER BY version LIMIT ? FOR UPDATE")) {
-      s.setInt(1, p.account);
-      s.setInt(2, p.container);
-      s.setString(3, p.name);
-      s.setInt(4, MAX_VERSIONS + 1);
+    try (PreparedStatement s = c.prepareStatement(SELECT_UNFENCED + " FOR UPDATE")) {
+      bindUnfenced(s, p.account, p.container, p.name);
       try (ResultSet r = s.executeQuery()) {
         int rows = 0;
         while (r.next()) {

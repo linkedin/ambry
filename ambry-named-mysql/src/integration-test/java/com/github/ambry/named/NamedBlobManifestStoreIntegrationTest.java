@@ -56,6 +56,7 @@ import com.github.ambry.protocol.GetOption;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestServiceException;
+import com.github.ambry.store.StoreKeyFactory;
 import com.github.ambry.utils.MockTime;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
@@ -147,6 +148,90 @@ public class NamedBlobManifestStoreIntegrationTest {
         .addOrUpdateContainer(new ContainerBuilder(CONTAINER, "container", Container.ContainerStatus.ACTIVE, "",
             ACCOUNT).build()).build()));
     return accounts;
+  }
+
+  @Test
+  public void testWiredRetirementConfirmsLostReplyWithoutLoadingReplacement() throws Exception {
+    withDatabase((db, disabled) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId replacement = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      NamedBlobDb.RetirementLoader loader = mock(NamedBlobDb.RetirementLoader.class);
+      doReturn(Collections.singletonList(child)).when(loader).load(root, MAX_CHILDREN);
+      try {
+        disabled.retire(container, NAME, keyFactory, loader);
+        fail("Fence-aware reads are disabled");
+      } catch (RestServiceException failure) {
+        assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+      }
+      verifyNoInteractions(loader);
+      try (Connection physical = db.getConnection()) {
+        Connection lostReply = mock(Connection.class, delegatesTo(physical));
+        doAnswer(call -> {
+          physical.commit();
+          insertNamed(db, 2, replacement, NamedBlobState.READY);
+          throw new SQLException("Simulated lost commit reply", "S1000", new SocketTimeoutException());
+        }).when(lostReply).commit();
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenAnswer(call -> db.getConnection()).thenReturn(lostReply)
+            .thenAnswer(call -> db.getConnection());
+        try (MySqlNamedBlobDb named = fenceAwareWriter(writer)) {
+          named.retire(container, NAME, keyFactory, loader);
+        }
+      }
+      verify(loader).load(root, MAX_CHILDREN);
+      verifyNoMoreInteractions(loader);
+      assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1 WHERE version=1"));
+      assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE version=2 AND retirement_fenced=FALSE"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1 WHERE version=2"));
+    });
+  }
+
+  @Test
+  public void testWiredRetirementRejectsReplacementAndUnsupportedRootsWithoutMutation() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId replacement = blob(BlobId.BlobDataType.SIMPLE);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      when(keyFactory.getStoreKey(replacement.getID())).thenReturn(replacement);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (MySqlNamedBlobDb named = fenceAwareWriter(db)) {
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> {
+            assertEquals(root, selected);
+            insertNamed(db, 2, replacement, NamedBlobState.READY);
+            return Collections.singletonList(child);
+          });
+          fail("The original intent did not represent the replacement");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+        }
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> {
+            fail("All roots must be supported before reading any children");
+            return Collections.emptyList();
+          });
+          fail("A simple root is not supported");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(2, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced=FALSE"));
+    });
+  }
+
+  private static MySqlNamedBlobDb fenceAwareWriter(DataSource writer) throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty(MySqlNamedBlobDbConfig.HONOR_RETIREMENT_FENCE, "true");
+    return namedDb(writer, properties, SystemTime.getInstance());
   }
 
   @Test

@@ -27,6 +27,7 @@ import java.util.List;
  * A class to serialize and deserialize MetadataContent which forms the content of a Metadata Blob.
  */
 public class MetadataContentSerDe {
+  static final int NO_CHUNK_ID_LIMIT = -1;
 
   /**
    * Serialize the input list of keys that form the metadata content.
@@ -70,17 +71,53 @@ public class MetadataContentSerDe {
    */
   public static CompositeBlobInfo deserializeMetadataContentRecord(ByteBuffer buf, StoreKeyFactory storeKeyFactory)
       throws IOException, MessageFormatException {
+    return deserializeMetadataContentRecord(buf, storeKeyFactory, NO_CHUNK_ID_LIMIT);
+  }
+
+  /**
+   * Decode metadata only if the number of child IDs fits the request budget.
+   * @param buf the serialized metadata content.
+   * @param storeKeyFactory the factory to use to deserialize child IDs.
+   * @param maxChunkIds the remaining child ID budget, or {@code -1} for an unbounded decode.
+   * @return the composite metadata, including all child IDs in order.
+   * @throws ChunkCountLimitExceededException if the number of child IDs exceeds the budget.
+   * @throws IOException if the metadata cannot be read.
+   * @throws MessageFormatException if the metadata version is not supported.
+   */
+  public static CompositeBlobInfo deserializeMetadataContentRecord(ByteBuffer buf, StoreKeyFactory storeKeyFactory,
+      int maxChunkIds) throws IOException, MessageFormatException {
+    if (maxChunkIds < NO_CHUNK_ID_LIMIT) {
+      throw new IllegalArgumentException("Invalid maxChunkIds: " + maxChunkIds);
+    }
     int version = buf.getShort();
     switch (version) {
       case MessageFormatRecord.Metadata_Content_Version_V2:
         return MessageFormatRecord.Metadata_Content_Format_V2.deserializeMetadataContentRecord(
-            new DataInputStream(new ByteBufferInputStream(buf)), storeKeyFactory);
+            new DataInputStream(new ByteBufferInputStream(buf)), storeKeyFactory, maxChunkIds);
       case MessageFormatRecord.Metadata_Content_Version_V3:
         return MessageFormatRecord.Metadata_Content_Format_V3.deserializeMetadataContentRecord(
-            new DataInputStream(new ByteBufferInputStream(buf)), storeKeyFactory);
+            new DataInputStream(new ByteBufferInputStream(buf)), storeKeyFactory, maxChunkIds);
       default:
         throw new MessageFormatException("Unknown version encountered for MetadataContent: " + version,
             MessageFormatErrorCodes.UnknownFormatVersion);
+    }
+  }
+
+  static void checkChunkCount(long chunkCount, int maxChunkIds) throws IOException {
+    if (maxChunkIds != NO_CHUNK_ID_LIMIT) {
+      if (chunkCount <= 0) {
+        throw new IOException("Invalid metadata chunk count: " + chunkCount);
+      }
+      if (chunkCount > maxChunkIds) {
+        throw new ChunkCountLimitExceededException(chunkCount, maxChunkIds);
+      }
+    }
+  }
+
+  /** Indicates that a metadata record declares more child IDs than the request permits. */
+  public static final class ChunkCountLimitExceededException extends IOException {
+    private ChunkCountLimitExceededException(long chunkCount, int maxChunkIds) {
+      super("Metadata declares " + chunkCount + " chunk IDs; limit is " + maxChunkIds);
     }
   }
 }
