@@ -529,13 +529,27 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     }
   }
 
-  @Override
-  public void retire(Container container, String blobName, StoreKeyFactory keyFactory, RetirementLoader loader)
-      throws Exception {
+  private void requireRetirementEnabled() throws RestServiceException {
     if (!config.honorRetirementFence || config.enableHardDelete) {
       throw new RestServiceException("Named retirement requires fence-aware soft delete",
           RestServiceErrorCode.ServiceUnavailable);
     }
+  }
+
+  @Override
+  public void validateRetirementWriter() throws Exception {
+    requireRetirementEnabled();
+    TransactionExecutor writer = transactionExecutors.get(localDatacenter);
+    if (writer == null || writer.executor.isShutdown()) {
+      throw new IllegalStateException("Named retirement writer is unavailable");
+    }
+    writer.runRetirementTransaction(connection -> null);
+  }
+
+  @Override
+  public void retire(Container container, String blobName, StoreKeyFactory keyFactory, RetirementLoader loader)
+      throws Exception {
+    requireRetirementEnabled();
     short accountId = container.getParentAccountId();
     short containerId = container.getId();
     try (Retirement retirement = prepareRetirement(container, blobName, writer -> {
@@ -548,11 +562,12 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       int remaining = NamedBlobManifestStore.MAX_CHILDREN;
       for (Map.Entry<Long, BlobId> entry : roots.entrySet()) {
         if (remaining == 0) {
-          throw new SQLDataException("Too many children for named retirement");
+          metricsRecoder.retirementChildBudgetExhaustedCount.inc();
+          throw new RestServiceException("Named retirement exceeds its child limit", RestServiceErrorCode.Conflict);
         }
         List<? extends StoreKey> children = loader.load(entry.getValue(), remaining);
         if (children == null || children.isEmpty() || children.size() > remaining) {
-          throw new SQLDataException("Invalid child list for named retirement");
+          throw new RestServiceException("Invalid child list for named retirement", RestServiceErrorCode.Conflict);
         }
         remaining -= children.size();
         pending.put(entry.getKey(),
@@ -562,10 +577,14 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     })) {
       try {
         retirement.publish();
+      } catch (RolledBackRetirementConflict refusal) {
+        throw new RestServiceException("Named blob history changed before retirement", refusal,
+            RestServiceErrorCode.Conflict);
       } catch (Exception publishFailure) {
         // Never rediscover the name after a failed publish: it could already point to a replacement.
         try {
           if (retirement.isPublished()) {
+            metricsRecoder.retirementReceiptRecoveredCount.inc();
             return;
           }
         } catch (Exception confirmationFailure) {
@@ -573,11 +592,18 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             publishFailure.addSuppressed(confirmationFailure);
           }
         }
+        metricsRecoder.retirementUnconfirmedCount.inc();
         throw new RestServiceException("Named retirement was not confirmed", publishFailure,
             RestServiceErrorCode.ServiceUnavailable);
       }
-    } catch (SQLDataException unsupported) {
+    } catch (RolledBackRetirementConflict unsupported) {
       throw new RestServiceException("Named blob history cannot be retired", unsupported, RestServiceErrorCode.Conflict);
+    }
+  }
+
+  private static final class RolledBackRetirementConflict extends SQLDataException {
+    RolledBackRetirementConflict(NamedBlobManifestStore.RetirementConflict cause) {
+      super(cause.getMessage(), cause);
     }
   }
 
@@ -1011,6 +1037,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           }
         }
         returnConnection(connection, mode, timeoutToRestore, failure);
+        if (retirement && failure instanceof NamedBlobManifestStore.RetirementConflict) {
+          // A domain refusal can only be reported after rollback succeeds.
+          throw new RolledBackRetirementConflict((NamedBlobManifestStore.RetirementConflict) failure);
+        }
         throw failure;
       }
       returnConnection(connection, mode, timeoutToRestore, null);

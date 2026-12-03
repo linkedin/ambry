@@ -112,6 +112,11 @@ public interface NamedBlobDb extends Closeable {
    */
   CompletableFuture<DeleteResult> delete(String accountName, String containerName, String blobName);
 
+  /** Check that the local writer supports retirement before starting an opted-in frontend. */
+  default void validateRetirementWriter() throws Exception {
+    throw new IllegalStateException("Named retirement is unavailable");
+  }
+
   /**
    * Retire the unfenced versions of the authorized name without deleting data. Blocks on the caller's worker.
    * The loader must return the full ordered child list of the exact root, decoding at most the supplied limit.

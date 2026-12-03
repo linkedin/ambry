@@ -154,7 +154,7 @@ public class S3BatchDeleteHandlerTest {
     SecurityService security = new FrontendTestSecurityServiceFactory().getSecurityService();
     try (NamedBlobRetirementHandler retirement = new NamedBlobRetirementHandler(
         account.getName() + "/" + container.getName(), db, router, clusterMap,
-        QuotaTestUtils.createDummyQuotaManager())) {
+        QuotaTestUtils.createDummyQuotaManager(), metrics.getMetricRegistry())) {
       DeleteBlobHandler delete = new DeleteBlobHandler(router, security, null, injector, metrics, clusterMap,
           QuotaTestUtils.createDummyQuotaManager(), ACCOUNT_SERVICE, null, retirement);
       S3BatchDeleteHandler batch = new S3BatchDeleteHandler(delete, metrics);

@@ -77,19 +77,19 @@ final class NamedBlobManifestStore {
         int rows = 0;
         while (r.next()) {
           if (++rows > MAX_VERSIONS || !name.equals(r.getString(1))) {
-            throw new SQLDataException("Unsupported named version range");
+            throw new RetirementConflict("Unsupported named version range");
           }
           if (r.getBoolean(5)) {
             continue;
           }
           byte[] bytes = r.getBytes(3);
           if (r.getInt(4) != NamedBlobState.READY.ordinal() || bytes == null || bytes.length == 0) {
-            throw new SQLDataException("Ineligible named version");
+            throw new RetirementConflict("Ineligible named version");
           }
           StoreKey key = keyFactory.getStoreKey(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
           if (!(key instanceof BlobId) || !Arrays.equals(bytes, key.toBytes())
               || !isCompositeRoot((BlobId) key, account, container)) {
-            throw new SQLDataException("Unsupported named composite capture");
+            throw new RetirementConflict("Unsupported named composite capture");
           }
           roots.put(r.getLong(2), (BlobId) key);
         }
@@ -276,7 +276,7 @@ final class NamedBlobManifestStore {
         int rows = 0;
         while (r.next()) {
           if (++rows > MAX_VERSIONS || !p.name.equals(r.getString(1))) {
-            throw new SQLDataException("Unsupported named version range");
+            throw new RetirementConflict("Unsupported named version range");
           }
           long version = r.getLong(2);
           PreparedVersion expected = p.versions.get(version);
@@ -321,7 +321,7 @@ final class NamedBlobManifestStore {
             freshlyPublished.add(version);
           } else {
             // The whole transaction -- including this uncommitted insert -- is rolled back by the caller.
-            throw new SQLDataException("Unrepresented or ineligible named version");
+            throw new RetirementConflict("Unrepresented or ineligible named version");
           }
         } catch (SQLIntegrityConstraintViolationException duplicate) {
           if (duplicate.getErrorCode() != 1062) {
@@ -336,7 +336,7 @@ final class NamedBlobManifestStore {
       return;
     }
     if (freshlyPublished.size() != p.versions.size()) {
-      throw new SQLDataException("Partial manifest set");
+      throw new RetirementConflict("Partial manifest set");
     }
     try (PreparedStatement retireRow = c.prepareStatement(
         "UPDATE named_blobs_v2 SET retirement_fenced=TRUE,deleted_ts=NULL WHERE retirement_fenced=FALSE AND " + KEY);
@@ -350,7 +350,7 @@ final class NamedBlobManifestStore {
         bindKey(retireRow, p.account, p.container, p.name, version);
         bindKey(fence, p.account, p.container, p.name, version);
         if (retireRow.executeUpdate() != 1) {
-          throw new SQLDataException("Named version is no longer eligible");
+          throw new RetirementConflict("Named version is no longer eligible");
         }
         // Only the installed fence turns the explicit NULL into a delete timestamp.
         try (ResultSet r = fence.executeQuery()) {
@@ -373,15 +373,22 @@ final class NamedBlobManifestStore {
       bindKey(s, p.account, p.container, p.name, version);
       try (ResultSet r = s.executeQuery()) {
         if (!r.next()) {
-          throw new SQLDataException("Manifest belongs to a different publication");
+          throw new RetirementConflict("Manifest belongs to a different publication");
         }
         if (!MessageDigest.isEqual(r.getBytes(1), requested.hash)) {
-          throw new SQLDataException("Conflicting manifest for named version");
+          throw new RetirementConflict("Conflicting manifest for named version");
         }
         if (!MessageDigest.isEqual(r.getBytes(2), p.intentToken)) {
-          throw new SQLDataException("Manifest belongs to a different publication");
+          throw new RetirementConflict("Manifest belongs to a different publication");
         }
       }
+    }
+  }
+
+  /** A rejection raised by our transaction body, never by JDBC or commit. */
+  static final class RetirementConflict extends SQLDataException {
+    RetirementConflict(String message) {
+      super(message);
     }
   }
 

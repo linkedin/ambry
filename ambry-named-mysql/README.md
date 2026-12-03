@@ -139,14 +139,25 @@ before retrying `ALTER TABLE ... ADD INDEX`; each retry rebuilds the index. Afte
 
 `frontend.named.blob.retirement.namespace` defaults to empty. If set to one `account/container`, authorized native and
 S3 single-object named DELETEs for that namespace use retirement instead of the legacy named and router DELETEs. The
-writer refuses publication unless `mysql.named.blob.honor.retirement.fence` is enabled. Batch, dataset, and S3
-`versionId` DELETEs are rejected for the selected namespace; multipart aborts and raw-ID DELETEs do not use this path.
+frontend checks one local writer connection at startup when the namespace is set, and fails startup if the writer
+does not support fence-aware soft delete or the session is incompatible. The same session checks still run on
+every retirement checkout. The probe does not validate migration, permissions for publication, or failover targets.
+Batch, dataset, and S3 `versionId` DELETEs are rejected for the selected namespace; multipart aborts and raw-ID DELETEs
+do not use this path.
 
 The frontend uses one worker with no queue. Under the DB's admission permit, it selects exact live versions from the
 local writer, closes the selection transaction, and fetches only their root metadata by ID. The router bypasses its
 negative cache and checks the remaining child budget before allocating the decoded list. Publication rechecks the full
-name range under lock. If the commit reply is lost, the same request checks only its exact receipt. A missing or
-unreadable receipt returns an error, not success.
+name range under lock. A known history conflict with a successful rollback returns `409`. If the commit reply is
+lost, the same request checks only its exact receipt. A missing or unreadable receipt returns `503`, not success.
+An unreadable raw root returns `503` without fencing or creating an empty manifest; missing root metadata does not
+establish that the children are absent. Simple roots and live `IN_PROGRESS` versions return `409` without falling
+back to physical DELETE. Verify those restrictions are compatible with the selected namespace before enabling it.
+
+Monitor `NamedBlobRetirementHandler` success, processing latency, busy rejections, unsupported request shapes,
+conflicts, unreadable roots and descriptor-read child limits. The MySQL metrics distinguish recovery by receipt,
+an unconfirmed publication, and child-budget exhaustion between roots. Before raising concurrency, measure busy
+rejections and retry behavior with representative bursts alongside heap, descriptor latency and writer load.
 
 ## Before enabling publication
 

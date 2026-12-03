@@ -259,8 +259,11 @@ public class NamedBlobDeleteHandlerTest {
       return null;
     }).when(db).retire(eq(REF_CONTAINER), eq(BLOBNAME), any(), any());
     try (NamedBlobRetirementHandler retirement = retirement(db, exactRouter)) {
+      String name = MetricRegistry.name(NamedBlobRetirementHandler.class, "UnreadableRootCount");
+      long before = metrics.getMetricRegistry().counter(name).getCount();
       assertDeleteError(RestServiceErrorCode.ServiceUnavailable, delete(withRetirement(retirement, exactRouter),
           getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+      assertEquals(before + 1, metrics.getMetricRegistry().counter(name).getCount());
       verify(exactRouter).getBlob(eq("missing-root"), any(GetBlobOptions.class), isNull(),
           any(QuotaChargeCallback.class));
       verifyNoMoreInteractions(exactRouter);
@@ -269,7 +272,7 @@ public class NamedBlobDeleteHandlerTest {
 
   private NamedBlobRetirementHandler retirement(NamedBlobDb db, Router retirementRouter) {
     return new NamedBlobRetirementHandler(REF_ACCOUNT.getName() + "/" + REF_CONTAINER.getName(), db,
-        retirementRouter, CLUSTER_MAP, QuotaTestUtils.createDummyQuotaManager());
+        retirementRouter, CLUSTER_MAP, QuotaTestUtils.createDummyQuotaManager(), metrics.getMetricRegistry());
   }
 
   private DeleteBlobHandler withRetirement(NamedBlobRetirementHandler retirement, Router retirementRouter) {

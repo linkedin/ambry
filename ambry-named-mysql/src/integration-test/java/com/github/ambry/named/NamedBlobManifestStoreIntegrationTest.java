@@ -211,7 +211,7 @@ public class NamedBlobManifestStoreIntegrationTest {
           });
           fail("The original intent did not represent the replacement");
         } catch (RestServiceException failure) {
-          assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
         }
         try {
           named.retire(container, NAME, keyFactory, (selected, limit) -> {
@@ -232,6 +232,60 @@ public class NamedBlobManifestStoreIntegrationTest {
     Properties properties = new Properties();
     properties.setProperty(MySqlNamedBlobDbConfig.HONOR_RETIREMENT_FENCE, "true");
     return namedDb(writer, properties, SystemTime.getInstance());
+  }
+
+  @Test
+  public void testWiredRetirementDoesNotTreatJdbcDataExceptionDuringCommitAsConflict() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (Connection physical = db.getConnection()) {
+        Connection failingCommit = mock(Connection.class, delegatesTo(physical));
+        SQLException jdbcFailure = new SQLDataException("JDBC commit failure");
+        doThrow(jdbcFailure).when(failingCommit).commit();
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenAnswer(call -> db.getConnection()).thenReturn(failingCommit)
+            .thenAnswer(call -> db.getConnection());
+        try (MySqlNamedBlobDb named = fenceAwareWriter(writer)) {
+          try {
+            named.retire(container, NAME, keyFactory, (selected, limit) -> Collections.singletonList(child));
+            fail("A missing receipt must not confirm publication");
+          } catch (RestServiceException failure) {
+            assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+            assertSame(jdbcFailure, failure.getCause());
+          }
+        }
+        verify(writer, times(3)).getConnection();
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+    });
+  }
+
+  @Test
+  public void testRetirementWriterPreflightRejectsIncompatibleWriter() throws Exception {
+    withDatabase((db, disabled) -> {
+      try (MySqlNamedBlobDb ready = fenceAwareWriter(db)) {
+        ready.validateRetirementWriter();
+      }
+      try (Connection connection = db.getConnection(); Statement sql = connection.createStatement()) {
+        sql.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenReturn(connection);
+        try (MySqlNamedBlobDb notReady = fenceAwareWriter(writer)) {
+          try {
+            notReady.validateRetirementWriter();
+            fail("Startup validation accepted a non-REPEATABLE READ session");
+          } catch (SQLException failure) {
+            assertTrue(failure.getMessage(), failure.getMessage().contains("idle autocommit REPEATABLE READ"));
+          }
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+    });
   }
 
   @Test
@@ -1455,7 +1509,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
       insertNamed(db, 1, root, NamedBlobState.READY);
       for (String option : Arrays.asList("autoReconnect", "autoReconnectForPools", "reconnectAtTxEnd")) {
-        MysqlDataSource unsafeSource = source(db.unwrap(MysqlDataSource.class).getDatabaseName());
+        MysqlDataSource unsafeSource = source(((MysqlDataSource) db).getDatabaseName());
         unsafeSource.setUrl(unsafeSource.getUrl() + "?" + option + "=true");
         try (MySqlNamedBlobDb unsafe = namedDb(unsafeSource);
             MySqlNamedBlobDb.Retirement retirement = unsafe.prepareRetirement("account", "container", NAME,

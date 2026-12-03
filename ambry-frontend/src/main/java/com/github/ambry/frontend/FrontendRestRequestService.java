@@ -188,6 +188,18 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
     if (responseHandler == null) {
       throw new InstantiationException("ResponseHandler is not set.");
     }
+    if (!frontendConfig.namedBlobRetirementNamespace.isEmpty()) {
+      try {
+        if (namedBlobDb == null) {
+          throw new IllegalStateException("Named blob DB is not configured");
+        }
+        namedBlobDb.validateRetirementWriter();
+      } catch (Exception e) {
+        InstantiationException failure = new InstantiationException("Named retirement writer is not ready");
+        failure.initCause(e);
+        throw failure;
+      }
+    }
     long startupBeginTime = System.currentTimeMillis();
     try {
       quotaManager.init();
@@ -215,7 +227,7 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
         new CopyDatasetVersionHandler(securityService, accountService, frontendMetrics, accountAndContainerInjector);
     if (!frontendConfig.namedBlobRetirementNamespace.isEmpty()) {
       retirementHandler = new NamedBlobRetirementHandler(frontendConfig.namedBlobRetirementNamespace, namedBlobDb,
-          router, clusterMap, quotaManager);
+          router, clusterMap, quotaManager, frontendMetrics.getMetricRegistry());
     }
     deleteBlobHandler =
         new DeleteBlobHandler(router, securityService, idConverter, accountAndContainerInjector, frontendMetrics,

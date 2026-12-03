@@ -13,6 +13,9 @@
  */
 package com.github.ambry.frontend;
 
+import com.codahale.metrics.Counter;
+import com.codahale.metrics.Histogram;
+import com.codahale.metrics.MetricRegistry;
 import com.github.ambry.account.Account;
 import com.github.ambry.account.Container;
 import com.github.ambry.clustermap.ClusterMap;
@@ -53,16 +56,32 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
   private final Router router;
   private final BlobIdFactory keyFactory;
   private final QuotaManager quotaManager;
+  private final Counter successCount;
+  private final Counter busyCount;
+  private final Counter unsupportedCount;
+  private final Counter conflictCount;
+  private final Counter unreadableRootCount;
+  private final Counter childLimitCount;
+  private final Histogram processingTimeInMs;
   private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
       new SynchronousQueue<>(), new Utils.SchedulerThreadFactory("NamedBlobRetirement", true));
 
   NamedBlobRetirementHandler(String namespace, NamedBlobDb namedBlobDb, Router router, ClusterMap clusterMap,
-      QuotaManager quotaManager) {
+      QuotaManager quotaManager, MetricRegistry registry) {
     this.namespace = namespace;
     this.namedBlobDb = namedBlobDb;
     this.router = router;
     this.keyFactory = new BlobIdFactory(clusterMap);
     this.quotaManager = quotaManager;
+    successCount = registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "SuccessCount"));
+    busyCount = registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "BusyCount"));
+    unsupportedCount = registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "UnsupportedCount"));
+    conflictCount = registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "ConflictCount"));
+    unreadableRootCount =
+        registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "UnreadableRootCount"));
+    childLimitCount = registry.counter(MetricRegistry.name(NamedBlobRetirementHandler.class, "ChildLimitCount"));
+    processingTimeInMs =
+        registry.histogram(MetricRegistry.name(NamedBlobRetirementHandler.class, "ProcessingTimeInMs"));
   }
 
   boolean matches(String account, String container) {
@@ -84,6 +103,7 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
     if (request.getRestMethod() != RestMethod.DELETE || request.getArgs().containsKey(S3_BATCH_DELETE_SUBREQUEST)
         || request.getArgs().containsKey(DATASET_DELETE_ENABLED) || RestUtils.isDatasetVersionQueryEnabled(request.getArgs())
         || (RestUtils.isS3Request(request) && request.getArgs().containsKey("versionId"))) {
+      unsupportedCount.inc();
       throw new RestServiceException("Only single-object named DELETE is supported in the retirement namespace",
           RestServiceErrorCode.NotAllowed);
     }
@@ -93,17 +113,26 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
     Container container = (Container) request.getArgs().get(TARGET_CONTAINER_KEY);
     try {
       worker.execute(() -> {
+        long startTime = System.nanoTime();
         Exception failure = null;
         try {
           QuotaChargeCallback charge = QuotaUtils.buildQuotaChargeCallback(request, quotaManager, false);
           namedBlobDb.retire(container, path.getBlobName(), keyFactory,
               (root, limit) -> loadChildren(root, limit, request, charge));
+          successCount.inc();
         } catch (Exception e) {
           failure = e;
+          if (e instanceof RestServiceException
+              && ((RestServiceException) e).getErrorCode() == RestServiceErrorCode.Conflict) {
+            conflictCount.inc();
+          }
+        } finally {
+          processingTimeInMs.update(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime));
         }
         callback.onCompletion(null, failure);
       });
     } catch (RejectedExecutionException e) {
+      busyCount.inc();
       throw new RestServiceException("Named retirement worker is busy or stopped", e,
           RestServiceErrorCode.ServiceUnavailable);
     }
@@ -128,6 +157,7 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
       if (failure instanceof RouterException) {
         RouterErrorCode code = ((RouterException) failure).getErrorCode();
         if (code == RouterErrorCode.BlobTooLarge) {
+          childLimitCount.inc();
           throw new RestServiceException("Named retirement exceeds its child limit", failure,
               RestServiceErrorCode.Conflict);
         }
@@ -137,6 +167,7 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
         }
       }
       // Storage absence does not prove that the name is absent (S3 maps NotFound to success).
+      unreadableRootCount.inc();
       throw new RestServiceException("Cannot read named retirement root", failure,
           RestServiceErrorCode.ServiceUnavailable);
     } catch (InterruptedException e) {
