@@ -99,6 +99,30 @@ public class GetBlobOptionsTest {
     TestUtils.assertException(IllegalArgumentException.class, () -> options.build(), null);
   }
 
+  @Test
+  public void testMaxChunkIdsOption() throws Exception {
+    assertFalse(new GetBlobOptionsBuilder().build().hasMaxChunkIds());
+    GetBlobOptionsBuilder options = new GetBlobOptionsBuilder();
+    TestUtils.assertException(IllegalArgumentException.class, () -> options.maxChunkIds(-1), null);
+    for (GetBlobOptions.OperationType type : GetBlobOptions.OperationType.values()) {
+      if (type != GetBlobOptions.OperationType.BlobChunkIds) {
+        TestUtils.assertException(IllegalArgumentException.class,
+            () -> options.operationType(type).maxChunkIds(0).build(), null);
+      }
+    }
+    options.operationType(GetBlobOptions.OperationType.BlobChunkIds);
+    GetBlobOptions unbounded =
+        new GetBlobOptionsBuilder().operationType(GetBlobOptions.OperationType.BlobChunkIds).build();
+    GetBlobOptions bounded = options.maxChunkIds(0).build();
+    assertTrue(bounded.hasMaxChunkIds());
+    assertEquals(0, bounded.getMaxChunkIds());
+    assertOptionsAreDistinct(unbounded, bounded);
+    assertOptionsAreDistinct(bounded, options.maxChunkIds(1).build());
+    TestUtils.assertException(IllegalArgumentException.class,
+        () -> options.range(ByteRanges.fromLastNBytes(1)).build(), null);
+    TestUtils.assertException(IllegalArgumentException.class, () -> options.range(null).blobSegment(0).build(), null);
+  }
+
   /**
    * Test toString, equals, and hashCode methods.
    */

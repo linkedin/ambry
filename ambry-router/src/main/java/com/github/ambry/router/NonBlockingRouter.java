@@ -376,7 +376,7 @@ public class NonBlockingRouter implements Router {
 
     try {
       if (isOpen.get()) {
-        if (notFoundCache.getIfPresent(blobIdStr) != null) {
+        if (!options.shouldBypassNotFoundCache() && notFoundCache.getIfPresent(blobIdStr) != null) {
           logger.info("Blob {} is known to be missing in servers", blobIdStr);
           RouterException routerException;
           if (options.getOperationType() == GetBlobOptions.OperationType.BlobInfo) {
