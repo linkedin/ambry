@@ -32,6 +32,8 @@ public class GetBlobOptionsBuilder {
   private boolean rawMode = false;
   private RestRequest restRequest = null;
   private int blobSegmentIdx = NO_BLOB_SEGMENT_IDX_SPECIFIED;
+  private int maxChunkIds = NO_CHUNK_ID_LIMIT;
+  private boolean bypassNotFoundCache;
 
   /**
    * @param operationType the {@link GetBlobOptions.OperationType} for this request.
@@ -101,10 +103,34 @@ public class GetBlobOptionsBuilder {
   }
 
   /**
+   * Limit an exact, whole-blob {@link GetBlobOptions.OperationType#BlobChunkIds} request.
+   * The request returns no data channel and fails with {@link RouterErrorCode#BlobTooLarge} if the metadata
+   * declares more child IDs than the limit. A limit of zero permits blobs with no child IDs.
+   * @param maxChunkIds the nonnegative remaining child ID budget.
+   * @return this builder
+   */
+  public GetBlobOptionsBuilder maxChunkIds(int maxChunkIds) {
+    if (maxChunkIds < 0) {
+      throw new IllegalArgumentException("maxChunkIds must be nonnegative");
+    }
+    this.maxChunkIds = maxChunkIds;
+    return this;
+  }
+
+  /**
+   * @param bypassNotFoundCache whether to ignore cached not-found results when starting the GET.
+   * @return this builder
+   */
+  public GetBlobOptionsBuilder bypassNotFoundCache(boolean bypassNotFoundCache) {
+    this.bypassNotFoundCache = bypassNotFoundCache;
+    return this;
+  }
+
+  /**
    * @return the {@link GetBlobOptions} built.
    */
   public GetBlobOptions build() {
     return new GetBlobOptions(operationType, getOption, range, resolveRangeOnEmptyBlob, rawMode, blobSegmentIdx,
-        restRequest);
+        restRequest, maxChunkIds, bypassNotFoundCache);
   }
 }

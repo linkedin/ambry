@@ -9,6 +9,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.*;
 
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -26,11 +27,13 @@ import java.util.Properties;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
@@ -53,10 +56,12 @@ import com.github.ambry.protocol.GetOption;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestServiceException;
+import com.github.ambry.store.StoreKeyFactory;
 import com.github.ambry.utils.MockTime;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
 import com.mysql.cj.jdbc.MysqlDataSource;
+import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
 public class NamedBlobManifestStoreIntegrationTest {
@@ -118,12 +123,23 @@ public class NamedBlobManifestStoreIntegrationTest {
     return namedDb(db, new Properties(), SystemTime.getInstance());
   }
 
+  private static MySqlNamedBlobDb namedDb(DataSource db, boolean hardDelete) throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty(MySqlNamedBlobDbConfig.ENABLE_HARD_DELETE, Boolean.toString(hardDelete));
+    return namedDb(db, properties, SystemTime.getInstance());
+  }
+
   private static MySqlNamedBlobDb namedDb(DataSource db, Properties properties, Time time) throws Exception {
+    return namedDb(db, properties, time, new Metrics(new MetricRegistry(), ""));
+  }
+
+  private static MySqlNamedBlobDb namedDb(DataSource db, Properties properties, Time time, Metrics metrics)
+      throws Exception {
     properties.setProperty(MySqlNamedBlobDbConfig.DB_INFO,
         "[{\"url\":\"jdbc:mysql://[::1]\",\"datacenter\":\"local\",\"isWriteable\":true,"
             + "\"username\":\"unused\",\"password\":\"unused\",\"sslMode\":\"NONE\"}]");
     return new MySqlNamedBlobDb(fixtureAccounts(), new MySqlNamedBlobDbConfig(new VerifiableProperties(properties)),
-        endpoint -> db, "local", new Metrics(new MetricRegistry(), ""), time);
+        endpoint -> db, "local", metrics, time);
   }
 
   private static InMemAccountService fixtureAccounts() throws Exception {
@@ -132,6 +148,165 @@ public class NamedBlobManifestStoreIntegrationTest {
         .addOrUpdateContainer(new ContainerBuilder(CONTAINER, "container", Container.ContainerStatus.ACTIVE, "",
             ACCOUNT).build()).build()));
     return accounts;
+  }
+
+  @Test
+  public void testWiredRetirementConfirmsLostReplyWithoutLoadingReplacement() throws Exception {
+    withDatabase((db, disabled) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId replacement = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      NamedBlobDb.RetirementLoader loader = mock(NamedBlobDb.RetirementLoader.class);
+      doReturn(Collections.singletonList(child)).when(loader).load(root, MAX_CHILDREN);
+      try {
+        disabled.retire(container, NAME, keyFactory, loader);
+        fail("Fence-aware reads are disabled");
+      } catch (RestServiceException failure) {
+        assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+      }
+      verifyNoInteractions(loader);
+      try (Connection physical = db.getConnection()) {
+        Connection lostReply = mock(Connection.class, delegatesTo(physical));
+        doAnswer(call -> {
+          physical.commit();
+          insertNamed(db, 2, replacement, NamedBlobState.READY);
+          throw new SQLException("Simulated lost commit reply", "S1000", new SocketTimeoutException());
+        }).when(lostReply).commit();
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenAnswer(call -> db.getConnection()).thenReturn(lostReply)
+            .thenAnswer(call -> db.getConnection());
+        try (MySqlNamedBlobDb named = fenceAwareWriter(writer)) {
+          named.retire(container, NAME, keyFactory, loader);
+        }
+      }
+      verify(loader).load(root, MAX_CHILDREN);
+      verifyNoMoreInteractions(loader);
+      assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1 WHERE version=1"));
+      assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE version=2 AND retirement_fenced=FALSE"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1 WHERE version=2"));
+    });
+  }
+
+  @Test
+  public void testWiredRetirementRejectsReplacementAndUnsupportedRootsWithoutMutation() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId replacement = blob(BlobId.BlobDataType.SIMPLE);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      when(keyFactory.getStoreKey(replacement.getID())).thenReturn(replacement);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (MySqlNamedBlobDb named = fenceAwareWriter(db)) {
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> {
+            assertEquals(root, selected);
+            insertNamed(db, 2, replacement, NamedBlobState.READY);
+            return Collections.singletonList(child);
+          });
+          fail("The original intent did not represent the replacement");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
+        }
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> {
+            fail("All roots must be supported before reading any children");
+            return Collections.emptyList();
+          });
+          fail("A simple root is not supported");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(2, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced=FALSE"));
+    });
+  }
+
+  private static MySqlNamedBlobDb fenceAwareWriter(DataSource writer) throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty(MySqlNamedBlobDbConfig.HONOR_RETIREMENT_FENCE, "true");
+    return namedDb(writer, properties, SystemTime.getInstance());
+  }
+
+  @Test
+  public void testWiredRetirementRejectsInvalidDescriptorsBeforePublication() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (MySqlNamedBlobDb named = fenceAwareWriter(db)) {
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> Collections.singletonList(selected));
+          fail("A root must not be accepted as its own descriptor");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced"));
+    });
+  }
+
+  @Test
+  public void testWiredRetirementDoesNotTreatJdbcDataExceptionDuringCommitAsConflict() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (Connection physical = db.getConnection()) {
+        Connection failingCommit = mock(Connection.class, delegatesTo(physical));
+        SQLException jdbcFailure = new SQLDataException("JDBC commit failure");
+        doThrow(jdbcFailure).when(failingCommit).commit();
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenAnswer(call -> db.getConnection()).thenReturn(failingCommit)
+            .thenAnswer(call -> db.getConnection());
+        try (MySqlNamedBlobDb named = fenceAwareWriter(writer)) {
+          try {
+            named.retire(container, NAME, keyFactory, (selected, limit) -> Collections.singletonList(child));
+            fail("A missing receipt must not confirm publication");
+          } catch (RestServiceException failure) {
+            assertEquals(RestServiceErrorCode.ServiceUnavailable, failure.getErrorCode());
+            assertSame(jdbcFailure, failure.getCause());
+          }
+        }
+        verify(writer, times(3)).getConnection();
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+    });
+  }
+
+  @Test
+  public void testRetirementWriterPreflightRejectsIncompatibleWriter() throws Exception {
+    withDatabase((db, disabled) -> {
+      try (MySqlNamedBlobDb ready = fenceAwareWriter(db)) {
+        ready.validateRetirementWriter();
+      }
+      try (Connection connection = db.getConnection(); Statement sql = connection.createStatement()) {
+        sql.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenReturn(connection);
+        try (MySqlNamedBlobDb notReady = fenceAwareWriter(writer)) {
+          try {
+            notReady.validateRetirementWriter();
+            fail("Startup validation accepted a non-REPEATABLE READ session");
+          } catch (SQLException failure) {
+            assertTrue(failure.getMessage(), failure.getMessage().contains("idle autocommit REPEATABLE READ"));
+          }
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+    });
   }
 
   @Test
@@ -266,8 +441,7 @@ public class NamedBlobManifestStoreIntegrationTest {
   }
 
   /**
-   * Validate, publish and fence one named version in one call; there is no separate staging step, so the
-   * descriptors are supplied and consumed in the same transaction that retires the version.
+   * Capture descriptors in memory, then publish the manifest and fence the named version in one transaction.
    */
   private static void retireOne(MySqlNamedBlobDb db, long version, BlobId root, int count,
       Iterator<BlobId> children) throws Exception {
@@ -287,14 +461,21 @@ public class NamedBlobManifestStoreIntegrationTest {
 
   private static void retireMany(MySqlNamedBlobDb db, String name,
       Map<Long, NamedBlobManifestStore.PendingVersion> pending) throws Exception {
-    try {
-      db.retireWithManifests("account", "container", name, pending).get(10, TimeUnit.SECONDS);
-    } catch (ExecutionException e) {
-      if (e.getCause() instanceof SQLException) {
-        throw (SQLException) e.getCause();
-      }
-      throw e;
+    try (MySqlNamedBlobDb.Retirement retirement = db.prepareRetirement("account", "container", name, () -> pending)) {
+      retirement.publish();
     }
+  }
+
+  private static boolean isPublished(MySqlNamedBlobDb db, Map<Long, NamedBlobManifestStore.PendingVersion> pending)
+      throws Exception {
+    try (MySqlNamedBlobDb.Retirement retirement = db.prepareRetirement("account", "container", NAME, () -> pending)) {
+      return retirement.isPublished();
+    }
+  }
+
+  private static void retireInTransaction(Connection c, String name,
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending) throws SQLException {
+    NamedBlobManifestStore.retire(c, NamedBlobManifestStore.prepare(ACCOUNT, CONTAINER, name, pending));
   }
 
   private static Map<Long, NamedBlobManifestStore.PendingVersion> pendingFor(List<Long> versions,
@@ -333,10 +514,8 @@ public class NamedBlobManifestStoreIntegrationTest {
     List<String> ids = children.stream().map(BlobId::getID).collect(Collectors.toList());
     insertNamed(db, 7, old, NamedBlobState.READY);
     insertNamed(db, 8, replacement, NamedBlobState.IN_PROGRESS);
-    NamedBlobManifestStore writer = new NamedBlobManifestStore(db);
 
-    // Retirement only ever covers a contiguous prefix of the unfenced range: an unrequested, still-live version
-    // blocks retiring an older one, exactly as it did before capture and retire were merged.
+    // An unrequested, still-live version blocks retiring an older version of the same name.
     expectDataError("Unrepresented or ineligible",
         () -> retireOne(named, 7, old, children.size(), children.iterator()));
     assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
@@ -371,14 +550,13 @@ public class NamedBlobManifestStoreIntegrationTest {
     insertNamed(db, 8, replacement, NamedBlobState.READY);
     retireOne(named, 7, old, children.size(), children.iterator());
     // isPublished resolves a lost commit reply from the exact content-bound intent, not merely the version set.
-    assertTrue(writer.isPublished(NamedBlobManifestStore.prepare(ACCOUNT, CONTAINER, NAME,
-        Collections.singletonMap(7L, new NamedBlobManifestStore.PendingVersion(old, children.size(),
-            children.iterator())))));
+    assertTrue(isPublished(named, Collections.singletonMap(7L,
+        new NamedBlobManifestStore.PendingVersion(old, children.size(), children.iterator()))));
     Map<Long, NamedBlobManifestStore.PendingVersion> unpublishedPair = new LinkedHashMap<>();
     unpublishedPair.put(7L, new NamedBlobManifestStore.PendingVersion(old, children.size(), children.iterator()));
     unpublishedPair.put(8L, new NamedBlobManifestStore.PendingVersion(replacement, 1,
         Collections.singletonList(children.get(0)).iterator()));
-    assertFalse(writer.isPublished(NamedBlobManifestStore.prepare(ACCOUNT, CONTAINER, NAME, unpublishedPair)));
+    assertFalse(isPublished(named, unpublishedPair));
     assertEquals(replacement.getID(), named.get("account", "container", NAME).get(10, TimeUnit.SECONDS).getBlobId());
     // Remove the retired fixture row entirely: a worker that resolves the source name cannot pass.
     try (Connection c = db.getConnection(); PreparedStatement remove = c.prepareStatement(
@@ -458,10 +636,10 @@ public class NamedBlobManifestStoreIntegrationTest {
         retireOne(named, 1, root, 1, children.iterator());
         // A racer whose snapshot predates the winner's commit must still observe the published row when its own
         // locking read runs: that read is not snapshot-isolated, so the replay is idempotent rather than blind.
-        NamedBlobManifestStore.retire(loser, ACCOUNT, CONTAINER, NAME, Collections.singletonMap(1L,
+        retireInTransaction(loser, NAME, Collections.singletonMap(1L,
             new NamedBlobManifestStore.PendingVersion(root, 1, children.iterator())));
         expectDataError("Conflicting manifest for named version",
-            () -> NamedBlobManifestStore.retire(loser, ACCOUNT, CONTAINER, NAME, Collections.singletonMap(1L,
+            () -> retireInTransaction(loser, NAME, Collections.singletonMap(1L,
                 new NamedBlobManifestStore.PendingVersion(root, 1,
                     Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()))));
         loser.rollback();
@@ -560,7 +738,7 @@ public class NamedBlobManifestStoreIntegrationTest {
         rc.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         when(checkouts.getConnection()).thenReturn(rr, rc);
         publisher.setAutoCommit(false);
-        NamedBlobManifestStore.retire(publisher, ACCOUNT, CONTAINER, NAME, pending);
+        retireInTransaction(publisher, NAME, pending);
         CompletableFuture<PutResult> waiting = writer.put(lower, NamedBlobState.READY, true);
         awaitCount(publisher, "SELECT COUNT(*) FROM performance_schema.data_lock_waits"
             + " WHERE BLOCKING_THREAD_ID=PS_CURRENT_THREAD_ID()", 1);
@@ -866,7 +1044,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       try (Connection publisher = db.getConnection(); Connection replacement = db.getConnection();
           Statement insert = replacement.createStatement()) {
         publisher.setAutoCommit(false);
-        NamedBlobManifestStore.retire(publisher, ACCOUNT, CONTAINER, NAME, Collections.singletonMap(7L,
+        retireInTransaction(publisher, NAME, Collections.singletonMap(7L,
             new NamedBlobManifestStore.PendingVersion(root, 1, children.iterator())));
         insert.execute("SET SESSION innodb_lock_wait_timeout=1");
         String put = "INSERT INTO named_blobs_v2 (account_id,container_id,blob_name,version,blob_id,blob_state)"
@@ -923,10 +1101,9 @@ public class NamedBlobManifestStoreIntegrationTest {
       reversed.sort(Collections.reverseOrder());
       try (Connection replay = db.getConnection()) {
         replay.setAutoCommit(false);
-        NamedBlobManifestStore.retire(replay, ACCOUNT, CONTAINER, NAME,
-            pendingFor(reversed, roots, childrenByVersion));
+        retireInTransaction(replay, NAME, pendingFor(reversed, roots, childrenByVersion));
         try {
-          NamedBlobManifestStore.retire(replay, ACCOUNT, CONTAINER, NAME, Collections.emptyMap());
+          retireInTransaction(replay, NAME, Collections.emptyMap());
           fail("An empty set is not a publication receipt");
         } catch (IllegalArgumentException expected) {
           assertEquals("Invalid number of manifests", expected.getMessage());
@@ -972,7 +1149,7 @@ public class NamedBlobManifestStoreIntegrationTest {
             + " AND info LIKE 'UPDATE named_blobs_v2 SET blob_state=%'") == 0) {
           assertTrue("TTL statement never began", System.nanoTime() < deadline && !blocked.isDone());
         }
-        NamedBlobManifestStore.retire(publisher, ACCOUNT, CONTAINER, NAME, Collections.singletonMap(7L,
+        retireInTransaction(publisher, NAME, Collections.singletonMap(7L,
             new NamedBlobManifestStore.PendingVersion(root, 1, children.iterator())));
         publisher.commit();
         assertEquals("45000", blocked.get(10, TimeUnit.SECONDS));
@@ -1152,9 +1329,9 @@ public class NamedBlobManifestStoreIntegrationTest {
         }
         // Both are genuinely fresh inserts into the same, otherwise empty manifest table; a preceding locking
         // read on either absent key would gap-lock the other, and the two inserts would then deadlock (1213).
-        NamedBlobManifestStore.retire(first, ACCOUNT, CONTAINER, nameA, Collections.singletonMap(1L,
+        retireInTransaction(first, nameA, Collections.singletonMap(1L,
             new NamedBlobManifestStore.PendingVersion(rootA, 1, childrenA.iterator())));
-        NamedBlobManifestStore.retire(second, ACCOUNT, CONTAINER, nameB, Collections.singletonMap(1L,
+        retireInTransaction(second, nameB, Collections.singletonMap(1L,
             new NamedBlobManifestStore.PendingVersion(rootB, 1, childrenB.iterator())));
         first.commit();
         second.commit();
@@ -1199,23 +1376,16 @@ public class NamedBlobManifestStoreIntegrationTest {
       insertNamed(db, 1, publishedRoot, NamedBlobState.READY);
       List<BlobId> children = Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK));
       retireOne(named, 1, publishedRoot, 1, children.iterator());
-      NamedBlobManifestStore writer = new NamedBlobManifestStore(db);
-      assertFalse(writer.isPublished(NamedBlobManifestStore.prepare(ACCOUNT, CONTAINER, NAME,
-          Collections.singletonMap(1L, new NamedBlobManifestStore.PendingVersion(impostorRoot, 1,
-              Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator())))));
+      assertFalse(isPublished(named, Collections.singletonMap(1L,
+          new NamedBlobManifestStore.PendingVersion(impostorRoot, 1,
+              Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()))));
       expectDataError("Conflicting manifest for named version", () -> retireOne(named, 1, impostorRoot, 1,
           Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()));
     });
   }
 
-  /**
-   * The concretely reported gap: retireWithManifests used to capture the caller's own mutable map by reference
-   * into a lambda queued for a background thread. Everything is now validated and every iterator fully consumed
-   * into an immutable, caller-retainable description before that dispatch, so mutating or clearing the caller's
-   * map immediately after the call returns must not change what gets published.
-   */
   @Test
-  public void testMutatingCallerMapAfterDispatchDoesNotAffectThePublishedContent() throws Exception {
+  public void testMutatingCallerMapAfterPreparationDoesNotAffectThePublishedContent() throws Exception {
     withDatabase((db, named) -> {
       BlobId root = blob(BlobId.BlobDataType.METADATA);
       BlobId decoy = blob(BlobId.BlobDataType.METADATA);
@@ -1223,16 +1393,378 @@ public class NamedBlobManifestStoreIntegrationTest {
       List<BlobId> children = Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK));
       Map<Long, NamedBlobManifestStore.PendingVersion> pending = new LinkedHashMap<>();
       pending.put(1L, new NamedBlobManifestStore.PendingVersion(root, 1, children.iterator()));
-      Future<Void> future = named.retireWithManifests("account", "container", NAME, pending);
-      // Mutate the caller's own map immediately after dispatch: a captured reference to this map would let this
-      // mutation race the background transaction and silently change what it publishes.
-      pending.clear();
-      pending.put(1L, new NamedBlobManifestStore.PendingVersion(decoy, 1,
-          Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()));
-      future.get(10, TimeUnit.SECONDS);
+      try (MySqlNamedBlobDb.Retirement retirement =
+          named.prepareRetirement("account", "container", NAME, () -> pending)) {
+        pending.clear();
+        pending.put(1L, new NamedBlobManifestStore.PendingVersion(decoy, 1,
+            Collections.singletonList(blob(BlobId.BlobDataType.DATACHUNK)).iterator()));
+        retirement.publish();
+      }
       NamedBlobManifestStore worker = new NamedBlobManifestStore(db);
       NamedBlobManifestStore.Manifest manifest = worker.getPublished(ACCOUNT, CONTAINER, NAME, 1);
       assertEquals(root.getID(), manifest.root);
+    });
+  }
+
+  @Test
+  public void testReplacementDuringEncodingCannotChangeValidatedVersion() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId first = blob(BlobId.BlobDataType.METADATA);
+      BlobId second = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, first, NamedBlobState.READY);
+      insertNamed(db, 2, second, NamedBlobState.READY);
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending = new LinkedHashMap<>();
+      pending.put(1L, new NamedBlobManifestStore.PendingVersion(first, 1, new Iterator<BlobId>() {
+        private boolean consumed;
+
+        @Override
+        public boolean hasNext() {
+          return !consumed;
+        }
+
+        @Override
+        public BlobId next() {
+          consumed = true;
+          pending.put(2L, new NamedBlobManifestStore.PendingVersion(first, MAX_CHILDREN, poisonIterator()));
+          return child;
+        }
+      }));
+      pending.put(2L, new NamedBlobManifestStore.PendingVersion(second, 1, Collections.singleton(child).iterator()));
+      retireMany(named, pending);
+      NamedBlobManifestStore store = new NamedBlobManifestStore(db);
+      NamedBlobManifestStore.Manifest manifest = store.getPublished(ACCOUNT, CONTAINER, NAME, 2);
+      assertEquals(second.getID(), manifest.root);
+      assertEquals(Collections.singletonList(child.getID()), store.read(manifest));
+    });
+  }
+
+  @Test
+  public void testAdmissionCoversPreparationAndRecoveryAndReleasesOnFailure() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      ExecutorService preparer = Executors.newSingleThreadExecutor();
+      CountDownLatch preparing = new CountDownLatch(1);
+      CountDownLatch resume = new CountDownLatch(1);
+      Future<MySqlNamedBlobDb.Retirement> preparingFuture = preparer.submit(
+          () -> named.prepareRetirement("account", "container", NAME, () -> {
+            preparing.countDown();
+            try {
+              assertTrue(resume.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(e);
+            }
+            return Collections.emptyMap();
+          }));
+      try {
+        assertTrue(preparing.await(10, TimeUnit.SECONDS));
+        assertRetirementBusy(named);
+      } finally {
+        resume.countDown();
+        preparer.shutdown();
+      }
+      try {
+        preparingFuture.get(10, TimeUnit.SECONDS);
+        fail("No versions were supplied");
+      } catch (ExecutionException e) {
+        assertTrue(e.getCause().toString(), e.getCause() instanceof IllegalArgumentException);
+      }
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      try (MySqlNamedBlobDb.Retirement retirement = named.prepareRetirement("account", "container", NAME,
+          () -> Collections.singletonMap(1L,
+              new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+        assertFalse(retirement.isPublished());
+        retirement.publish();
+        assertRetirementBusy(named);
+      }
+      retireOne(named, 1, root, 1, Collections.singleton(child).iterator());
+    });
+  }
+
+  private static void assertRetirementBusy(MySqlNamedBlobDb named) throws Exception {
+    try {
+      named.prepareRetirement("account", "container", NAME, () -> {
+        throw new AssertionError("Rejected request must not fetch descriptors");
+      });
+      fail("Concurrent preparation was admitted");
+    } catch (RestServiceException e) {
+      assertEquals(RestServiceErrorCode.ServiceUnavailable, e.getErrorCode());
+    }
+  }
+
+  @Test
+  public void testExactHandleConfirmsLostReplyAfterOverCapReplacement() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      try (Connection physical = db.getConnection()) {
+        Connection lostReply = mock(Connection.class, delegatesTo(physical));
+        doAnswer(call -> {
+          physical.commit();
+          throw new SQLException("Simulated lost commit reply", "S1000", new SocketTimeoutException());
+        }).when(lostReply).commit();
+        DataSource writer = mock(DataSource.class);
+        when(writer.getConnection()).thenReturn(lostReply).thenAnswer(call -> db.getConnection());
+        Metrics metrics = new Metrics(new MetricRegistry(), "");
+        try (MySqlNamedBlobDb withLostReply = namedDb(writer, new Properties(), SystemTime.getInstance(), metrics);
+            MySqlNamedBlobDb.Retirement retirement = withLostReply.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(1L,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          assertLostReplyAndRecover(db, retirement, root, child);
+          assertEquals(1, metrics.retirementConnectionFailureCount.getCount());
+          assertEquals(0, metrics.getMetricRegistry().counter(
+              MetricRegistry.name(MySqlNamedBlobDb.class, "NamedBlobDBConnectionFailureCount.local")).getCount());
+        }
+        verify(lostReply, never()).rollback();
+      }
+    });
+  }
+
+  @Test
+  public void testRetirementRejectsConnectorJReconnectOptions() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      for (String option : Arrays.asList("autoReconnect", "autoReconnectForPools", "reconnectAtTxEnd")) {
+        MysqlDataSource unsafeSource = source(((MysqlDataSource) db).getDatabaseName());
+        unsafeSource.setUrl(unsafeSource.getUrl() + "?" + option + "=true");
+        try (MySqlNamedBlobDb unsafe = namedDb(unsafeSource);
+            MySqlNamedBlobDb.Retirement retirement = unsafe.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(1L,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          try {
+            retirement.publish();
+            fail("Accepted a writer with " + option);
+          } catch (SQLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("fixed physical MySQL session"));
+          }
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced"));
+    });
+  }
+
+  private static void assertLostReplyAndRecover(DataSource db, MySqlNamedBlobDb.Retirement retirement, BlobId root,
+      BlobId child) throws Exception {
+    try (Connection stale = db.getConnection(); Statement snapshot = stale.createStatement()) {
+      stale.setAutoCommit(false);
+      try (ResultSet rs = snapshot.executeQuery("SELECT COUNT(*) FROM named_blob_manifests_v1")) {
+        assertTrue(rs.next());
+        assertEquals(0, rs.getInt(1));
+      }
+      try {
+        retirement.publish();
+        fail("Expected the commit reply to be lost");
+      } catch (SQLException e) {
+        assertEquals("Simulated lost commit reply", e.getMessage());
+      }
+      for (int version = 2; version <= 34; version++) {
+        insertNamed(db, version, blob(BlobId.BlobDataType.METADATA), NamedBlobState.READY);
+      }
+      expectDataError("Unsupported named version range",
+          () -> retireInTransaction(stale, NAME, Collections.singletonMap(1L,
+              new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator()))));
+      stale.rollback();
+    }
+    assertTrue(retirement.isPublished());
+    retirement.publish();
+    assertEquals(33, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced=FALSE"));
+    assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+  }
+
+  @Test
+  public void testRetirementRejectsActiveWriterTransactionWithoutCommittingIt() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      try (Connection writer = db.getConnection(); Statement sql = writer.createStatement()) {
+        sql.execute("START TRANSACTION");
+        assertEquals(1, sql.executeUpdate("UPDATE named_blobs_v2 SET blob_size=123"));
+        assertTrue(writer.getAutoCommit());
+        DataSource source = mock(DataSource.class);
+        when(source.getConnection()).thenReturn(writer);
+        try (MySqlNamedBlobDb unsafe = namedDb(source);
+            MySqlNamedBlobDb.Retirement retirement = unsafe.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(1L,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          try {
+            retirement.publish();
+            fail("Borrowed an active writer transaction");
+          } catch (SQLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("idle autocommit"));
+          }
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE blob_size=123 OR retirement_fenced"));
+    });
+  }
+
+  @Test
+  public void testPublishOverridesPendingReadCommittedAndLocksNamingGap() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      try (Connection physical = db.getConnection(); Statement setting = physical.createStatement();
+          Connection competing = db.getConnection(); Statement limit = competing.createStatement()) {
+        setting.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        limit.execute("SET SESSION innodb_lock_wait_timeout=1");
+        Connection writer = mock(Connection.class, delegatesTo(physical));
+        doAnswer(call -> {
+          // Probe after the range was read but before any manifest or named-row write.
+          try {
+            insertNamed(competing, NAME, 2, blob(BlobId.BlobDataType.METADATA), NamedBlobState.READY);
+            fail("A replacement entered the name range before publication");
+          } catch (SQLException expected) {
+            assertEquals(expected.getMessage(), 1205, expected.getErrorCode());
+          }
+          return physical.prepareStatement(call.getArgument(0));
+        }).when(writer).prepareStatement(startsWith("INSERT INTO named_blob_manifests_v1"));
+        DataSource checkout = mock(DataSource.class);
+        when(checkout.getConnection()).thenReturn(writer).thenAnswer(call -> db.getConnection());
+        try (MySqlNamedBlobDb isolated = namedDb(checkout);
+            MySqlNamedBlobDb.Retirement retirement = isolated.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(1L,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          retirement.publish();
+          assertTrue(retirement.isPublished());
+        }
+        verify(writer).prepareStatement(startsWith("INSERT INTO named_blob_manifests_v1"));
+        insertNamed(competing, NAME, 2, blob(BlobId.BlobDataType.METADATA), NamedBlobState.READY);
+      }
+    });
+  }
+
+  @Test
+  public void testRetirementRestoresPooledTimeoutAndEvictsAfterReadStall() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      MysqlDataSource source;
+      try (Connection connection = db.getConnection()) {
+        source = source(connection.getCatalog());
+      }
+      source.setSocketTimeout(0);
+      HikariConfig config = new HikariConfig();
+      config.setDataSource(source);
+      config.setMaximumPoolSize(1);
+      config.setConnectionInitSql("SET SESSION innodb_lock_wait_timeout=15");
+      try (HikariDataSource pool = new HikariDataSource(config);
+          MySqlNamedBlobDb pooled = namedDb(pool);
+          MySqlNamedBlobDb.Retirement retirement = pooled.prepareRetirement("account", "container", NAME,
+              () -> Collections.singletonMap(1L,
+                  new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+        int originalId = ordinaryCheckout(pool, 0);
+        assertFalse(retirement.isPublished());
+        assertEquals(originalId, ordinaryCheckout(pool, 0));
+
+        try (Connection blocker = db.getConnection(); Statement lock = blocker.createStatement()) {
+          blocker.setAutoCommit(false);
+          try (ResultSet locked = lock.executeQuery("SELECT version FROM named_blobs_v2 FOR UPDATE")) {
+            assertTrue(locked.next());
+          }
+          try {
+            retirement.publish();
+            fail("Published while another transaction held the row lock");
+          } catch (SQLException expected) {
+            Throwable cause = expected;
+            while (cause != null && !(cause instanceof SocketTimeoutException)) {
+              cause = cause.getCause();
+            }
+            assertNotNull(expected.toString(), cause);
+          } finally {
+            blocker.rollback();
+          }
+        }
+        int replacementId = ordinaryCheckout(pool, 0);
+        assertNotEquals(originalId, replacementId);
+        assertFalse(retirement.isPublished());
+        retirement.publish();
+        assertTrue(retirement.isPublished());
+        assertEquals(replacementId, ordinaryCheckout(pool, 0));
+        assertEquals(1, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      }
+    });
+  }
+
+  @Test
+  public void testRetirementPreservesCommitAndEvictsWhenTimeoutRestoreFails() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      long version = 1;
+      insertNamed(db, version, root, NamedBlobState.READY);
+      try (Connection physical = db.getConnection()) {
+        int originalTimeout = physical.getNetworkTimeout();
+        AtomicBoolean committed = new AtomicBoolean();
+        AtomicBoolean restoreFailed = new AtomicBoolean();
+        Connection failingRestore = mock(Connection.class, delegatesTo(physical));
+        doAnswer(call -> {
+          physical.commit();
+          committed.set(true);
+          return null;
+        }).when(failingRestore).commit();
+        doAnswer(call -> {
+          // Fail only the first restore so a later Hikari health check cannot mask a missing eviction.
+          if (committed.get() && restoreFailed.compareAndSet(false, true)) {
+            throw new SQLException("Socket timeout restore failed", "HY000");
+          }
+          physical.setNetworkTimeout(call.getArgument(0), originalTimeout);
+          return null;
+        }).when(failingRestore).setNetworkTimeout(any(), eq(originalTimeout));
+        DataSource checkout = mock(DataSource.class);
+        when(checkout.getConnection()).thenReturn(failingRestore).thenAnswer(call -> db.getConnection());
+        HikariConfig config = new HikariConfig();
+        config.setDataSource(checkout);
+        config.setMaximumPoolSize(1);
+        config.setConnectionTimeout(3000);
+        try (HikariDataSource pool = new HikariDataSource(config);
+            MySqlNamedBlobDb pooled = namedDb(pool);
+            MySqlNamedBlobDb.Retirement retirement = pooled.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(version,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          int originalId = ordinaryCheckout(pool, originalTimeout);
+          retirement.publish();
+          assertTrue("Timeout restoration must fail after the real commit", restoreFailed.get());
+          assertNotEquals("The next borrower must get a different physical connection", originalId,
+              ordinaryCheckout(pool, originalTimeout));
+          assertTrue("The exact receipt must survive the cleanup failure", retirement.isPublished());
+        }
+      }
+    });
+  }
+
+  private static int ordinaryCheckout(DataSource pool, int expectedTimeout) throws SQLException {
+    try (Connection c = pool.getConnection(); Statement s = c.createStatement();
+        ResultSet rows = s.executeQuery("SELECT CONNECTION_ID()")) {
+      assertEquals(expectedTimeout, c.getNetworkTimeout());
+      assertTrue(c.getAutoCommit());
+      assertTrue(rows.next());
+      return rows.getInt(1);
+    }
+  }
+
+  @Test
+  public void testHardDeleteRejectsBeforeLoadingDescriptors() throws Exception {
+    withDatabase((db, named) -> {
+      try (MySqlNamedBlobDb hardDelete = namedDb(db, true)) {
+        try {
+          hardDelete.prepareRetirement("account", "container", NAME, () -> {
+            throw new AssertionError("Hard-delete mode must not fetch descriptors");
+          });
+          fail("Accepted manifest retirement in hard-delete mode");
+        } catch (UnsupportedOperationException expected) {
+          assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+        }
+      }
     });
   }
 
@@ -1251,7 +1783,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       try (Connection retiring = db.getConnection(); Connection replacing = db.getConnection();
           Statement replace = replacing.createStatement()) {
         retiring.setAutoCommit(false);
-        NamedBlobManifestStore.retire(retiring, ACCOUNT, CONTAINER, NAME, Collections.singletonMap(7L,
+        retireInTransaction(retiring, NAME, Collections.singletonMap(7L,
             new NamedBlobManifestStore.PendingVersion(root, 1, children.iterator())));
         replace.execute("SET SESSION innodb_lock_wait_timeout=1");
         try {
@@ -1399,6 +1931,7 @@ public class NamedBlobManifestStoreIntegrationTest {
     }
     db.setDatabaseName(schema);
     db.setServerTimezone("UTC");
+    db.setSocketTimeout(15_000);
     // Mirror production's Hikari useServerPrepStmts=true so large-payload tests exercise the same statement mode.
     db.setUseServerPrepStmts(true);
     return db;
@@ -1438,7 +1971,14 @@ public class NamedBlobManifestStoreIntegrationTest {
 
   private static void insertNamed(DataSource db, String name, long version, BlobId root, NamedBlobState state)
       throws SQLException {
-    try (Connection c = db.getConnection(); PreparedStatement s = c.prepareStatement(
+    try (Connection c = db.getConnection()) {
+      insertNamed(c, name, version, root, state);
+    }
+  }
+
+  private static void insertNamed(Connection c, String name, long version, BlobId root, NamedBlobState state)
+      throws SQLException {
+    try (PreparedStatement s = c.prepareStatement(
         "INSERT INTO named_blobs_v2 (account_id,container_id,blob_name,version,blob_id,blob_state)"
             + " VALUES (?,?,?,?,?,?)")) {
       s.setShort(1, ACCOUNT);

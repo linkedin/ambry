@@ -34,6 +34,9 @@ public class GetBlobOptions {
   private final boolean rawMode;
   private final int blobSegmentIdx;
   private final RestRequest restRequest;
+  private final int maxChunkIds;
+  private final boolean bypassNotFoundCache;
+  static final int NO_CHUNK_ID_LIMIT = -1;
   public static final int NO_BLOB_SEGMENT_IDX_SPECIFIED = -1;
 
   /**
@@ -51,6 +54,13 @@ public class GetBlobOptions {
    */
   public GetBlobOptions(OperationType operationType, GetOption getOption, ByteRange range,
       boolean resolveRangeOnEmptyBlob, boolean rawMode, int blobSegmentIdx, RestRequest restRequest) {
+    this(operationType, getOption, range, resolveRangeOnEmptyBlob, rawMode, blobSegmentIdx, restRequest,
+        NO_CHUNK_ID_LIMIT, false);
+  }
+
+  GetBlobOptions(OperationType operationType, GetOption getOption, ByteRange range,
+      boolean resolveRangeOnEmptyBlob, boolean rawMode, int blobSegmentIdx, RestRequest restRequest, int maxChunkIds,
+      boolean bypassNotFoundCache) {
     if (operationType == null || getOption == null) {
       throw new IllegalArgumentException("operationType and getOption must be defined");
     }
@@ -60,6 +70,12 @@ public class GetBlobOptions {
     if (rawMode && operationType != OperationType.All) {
       throw new IllegalArgumentException("Raw mode can be used only with OperationType.ALL");
     }
+    if (maxChunkIds != NO_CHUNK_ID_LIMIT && (operationType != OperationType.BlobChunkIds || range != null
+        || blobSegmentIdx != NO_BLOB_SEGMENT_IDX_SPECIFIED)) {
+      throw new IllegalArgumentException("maxChunkIds requires BlobChunkIds without a range or segment");
+    }
+    this.maxChunkIds = maxChunkIds;
+    this.bypassNotFoundCache = bypassNotFoundCache;
     this.operationType = operationType;
     this.getOption = getOption;
     this.range = range;
@@ -126,10 +142,33 @@ public class GetBlobOptions {
     return restRequest;
   }
 
+  /**
+   * @return whether the caller supplied a chunk ID limit.
+   */
+  public boolean hasMaxChunkIds() {
+    return maxChunkIds != NO_CHUNK_ID_LIMIT;
+  }
+
+  /**
+   * @return the maximum number of child IDs to decode, or {@code -1} if no limit was supplied.
+   */
+  public int getMaxChunkIds() {
+    return maxChunkIds;
+  }
+
+  /**
+   * @return whether the router should query storage despite a cached not-found result.
+   */
+  public boolean shouldBypassNotFoundCache() {
+    return bypassNotFoundCache;
+  }
+
   @Override
   public String toString() {
     return "GetBlobOptions{operationType=" + operationType + ", getOption=" + getOption + ", range=" + range
-        + ", rawMode=" + rawMode + ", blobSegmentIdx=" + blobSegmentIdx + ", restRequest=" + restRequest + '}';
+        + ", rawMode=" + rawMode + ", blobSegmentIdx=" + blobSegmentIdx + ", restRequest=" + restRequest
+        + (hasMaxChunkIds() ? ", maxChunkIds=" + maxChunkIds : "")
+        + (bypassNotFoundCache ? ", bypassNotFoundCache=true" : "") + '}';
   }
 
   @Override
@@ -141,14 +180,17 @@ public class GetBlobOptions {
       return false;
     }
     GetBlobOptions that = (GetBlobOptions) o;
-    return resolveRangeOnEmptyBlob == that.resolveRangeOnEmptyBlob && rawMode == that.rawMode
-        && blobSegmentIdx == that.blobSegmentIdx && operationType == that.operationType && getOption == that.getOption
+    return maxChunkIds == that.maxChunkIds && bypassNotFoundCache == that.bypassNotFoundCache
+        && resolveRangeOnEmptyBlob == that.resolveRangeOnEmptyBlob
+        && rawMode == that.rawMode && blobSegmentIdx == that.blobSegmentIdx && operationType == that.operationType
+        && getOption == that.getOption
         && Objects.equals(range, that.range) && Objects.equals(restRequest, that.restRequest);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(operationType, getOption, range, resolveRangeOnEmptyBlob, rawMode, blobSegmentIdx, restRequest);
+    return Objects.hash(operationType, getOption, range, resolveRangeOnEmptyBlob, rawMode, blobSegmentIdx, restRequest,
+        maxChunkIds, bypassNotFoundCache);
   }
 
   /**

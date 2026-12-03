@@ -36,6 +36,7 @@ import com.github.ambry.rest.RestUtils;
 import com.github.ambry.router.Router;
 import com.github.ambry.utils.Pair;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.GregorianCalendar;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -63,10 +64,19 @@ public class DeleteBlobHandler {
   private final QuotaManager quotaManager;
   private final AccountService accountService;
   private final IdSigningService idSigningService;
+  private final NamedBlobRetirementHandler retirementHandler;
 
   DeleteBlobHandler(Router router, SecurityService securityService, IdConverter idConverter,
       AccountAndContainerInjector accountAndContainerInjector, FrontendMetrics metrics, ClusterMap clusterMap,
       QuotaManager quotaManager, AccountService accountService, IdSigningService idSigningService) {
+    this(router, securityService, idConverter, accountAndContainerInjector, metrics, clusterMap, quotaManager,
+        accountService, idSigningService, null);
+  }
+
+  DeleteBlobHandler(Router router, SecurityService securityService, IdConverter idConverter,
+      AccountAndContainerInjector accountAndContainerInjector, FrontendMetrics metrics, ClusterMap clusterMap,
+      QuotaManager quotaManager, AccountService accountService, IdSigningService idSigningService,
+      NamedBlobRetirementHandler retirementHandler) {
     this.router = router;
     this.securityService = securityService;
     this.idConverter = idConverter;
@@ -76,6 +86,14 @@ public class DeleteBlobHandler {
     this.quotaManager = quotaManager;
     this.accountService = accountService;
     this.idSigningService = idSigningService;
+    this.retirementHandler = retirementHandler;
+  }
+
+  void rejectDatasetRetirement(RestRequest request) throws RestServiceException {
+    if (retirementHandler != null && retirementHandler.matchesAuthorizedNamespace(request)) {
+      throw new RestServiceException("Dataset DELETE is unsupported in the retirement namespace",
+          RestServiceErrorCode.NotAllowed);
+    }
   }
 
   public void handle(RestRequest restRequest, RestResponseChannel restResponseChannel, Callback<Void> callback)
@@ -145,13 +163,22 @@ public class DeleteBlobHandler {
     private Callback<Void> securityPostProcessRequestCallback() {
       return buildCallback(metrics.deleteBlobSecurityPostProcessRequestMetrics, result -> {
         String serviceId = RestUtils.getHeader(restRequest.getArgs(), RestUtils.Headers.SERVICE_ID, false);
+        RequestPath requestPath = getRequestPath(restRequest);
+        if (retirementHandler != null && requestPath.matchesOperation(NAMED_BLOB)) {
+          // Resolve the target from the same path the legacy DELETE converter would use, not from a header.
+          NamedBlobPath path = NamedBlobPath.parse(requestPath, Collections.emptyMap());
+          if (retirementHandler.matches(path.getAccountName(), path.getContainerName())
+              || retirementHandler.matchesAuthorizedNamespace(restRequest)) {
+            retirementHandler.handle(restRequest, path, routerCallback());
+            return;
+          }
+        }
         if (RestUtils.isDatasetVersionQueryEnabled(restRequest.getArgs())) {
           accountAndContainerInjector.injectDatasetForNamedBlob(restRequest);
           String datasetVersionPathString = getRequestPath(restRequest).getOperationOrBlobId(false);
           DatasetVersionRecord datasetVersionRecord =
               getDatasetVersionHelper(restRequest, datasetVersionPathString, accountService, metrics);
           if (datasetVersionRecord.getRenameFrom() != null) {
-            RequestPath requestPath = getRequestPath(restRequest);
             RequestPath newRequestPath = reconstructRequestPath(datasetVersionRecord, requestPath,
                 ((Account) restRequest.getArgs().get(InternalKeys.TARGET_ACCOUNT_KEY)).getName(),
                 ((Container) restRequest.getArgs().get(InternalKeys.TARGET_CONTAINER_KEY)).getName());
