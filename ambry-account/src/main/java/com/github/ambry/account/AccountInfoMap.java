@@ -16,9 +16,11 @@ package com.github.ambry.account;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.json.JSONObject;
@@ -290,11 +292,27 @@ class AccountInfoMap {
 
   /**
    * Adds or updates the {@code AccountInfoMap} with the input {@link Collection} of {@link Container}s.
+   * Containers are grouped by parent account so that each {@link Account} is rebuilt once. Rebuilding an account copies
+   * and validates all of its containers, so rebuilding once per container is quadratic in the account's container
+   * count, which made the initial full sync of large accounts take minutes.
    * @param containers collection of {@link Container}s to be added.
+   * @throws IllegalArgumentException if the parent {@link Account} of any container doesn't exist.
    */
   void addOrUpdateContainers(Collection<Container> containers) {
+    Map<Short, List<Container>> containersByAccountId = new LinkedHashMap<>();
     for (Container container : containers) {
-      addOrUpdateContainer(container.getParentAccountId(), container);
+      containersByAccountId.computeIfAbsent(container.getParentAccountId(), k -> new ArrayList<>()).add(container);
+    }
+    for (Map.Entry<Short, List<Container>> entry : containersByAccountId.entrySet()) {
+      Account account = idToAccountMap.get(entry.getKey());
+      if (account == null) {
+        throw new IllegalArgumentException("Account with ID " + entry.getKey() + "doesn't exist");
+      }
+      AccountBuilder accountBuilder = new AccountBuilder(account);
+      entry.getValue().forEach(accountBuilder::addOrUpdateContainer);
+      account = accountBuilder.build();
+      idToAccountMap.put(account.getId(), account);
+      nameToAccountMap.put(account.getName(), account);
     }
   }
 
