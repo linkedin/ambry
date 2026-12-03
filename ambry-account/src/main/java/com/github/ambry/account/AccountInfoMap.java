@@ -308,7 +308,7 @@ class AccountInfoMap {
     for (Map.Entry<Short, List<Container>> entry : containersByAccountId.entrySet()) {
       Account account = idToAccountMap.get(entry.getKey());
       if (account == null) {
-        throw new IllegalArgumentException("Account with ID " + entry.getKey() + "doesn't exist");
+        throw new IllegalArgumentException("Account with ID " + entry.getKey() + " doesn't exist");
       }
       AccountBuilder accountBuilder = new AccountBuilder(account);
       entry.getValue().forEach(accountBuilder::addOrUpdateContainer);
@@ -329,7 +329,7 @@ class AccountInfoMap {
   void addOrUpdateContainer(short accountId, Container container) {
     Account account = idToAccountMap.get(accountId);
     if (account == null) {
-      throw new IllegalArgumentException("Account with ID " + accountId + "doesn't exist");
+      throw new IllegalArgumentException("Account with ID " + accountId + " doesn't exist");
     }
     AccountBuilder accountBuilder = new AccountBuilder(account).addOrUpdateContainer(container);
     account = accountBuilder.build();
