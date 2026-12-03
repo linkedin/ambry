@@ -129,11 +129,16 @@ public class NamedBlobManifestStoreIntegrationTest {
   }
 
   private static MySqlNamedBlobDb namedDb(DataSource db, Properties properties, Time time) throws Exception {
+    return namedDb(db, properties, time, new Metrics(new MetricRegistry(), ""));
+  }
+
+  private static MySqlNamedBlobDb namedDb(DataSource db, Properties properties, Time time, Metrics metrics)
+      throws Exception {
     properties.setProperty(MySqlNamedBlobDbConfig.DB_INFO,
         "[{\"url\":\"jdbc:mysql://[::1]\",\"datacenter\":\"local\",\"isWriteable\":true,"
             + "\"username\":\"unused\",\"password\":\"unused\",\"sslMode\":\"NONE\"}]");
     return new MySqlNamedBlobDb(fixtureAccounts(), new MySqlNamedBlobDbConfig(new VerifiableProperties(properties)),
-        endpoint -> db, "local", new Metrics(new MetricRegistry(), ""), time);
+        endpoint -> db, "local", metrics, time);
   }
 
   private static InMemAccountService fixtureAccounts() throws Exception {
@@ -1343,14 +1348,44 @@ public class NamedBlobManifestStoreIntegrationTest {
         }).when(lostReply).commit();
         DataSource writer = mock(DataSource.class);
         when(writer.getConnection()).thenReturn(lostReply).thenAnswer(call -> db.getConnection());
-        try (MySqlNamedBlobDb withLostReply = namedDb(writer);
+        Metrics metrics = new Metrics(new MetricRegistry(), "");
+        try (MySqlNamedBlobDb withLostReply = namedDb(writer, new Properties(), SystemTime.getInstance(), metrics);
             MySqlNamedBlobDb.Retirement retirement = withLostReply.prepareRetirement("account", "container", NAME,
                 () -> Collections.singletonMap(1L,
                     new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
           assertLostReplyAndRecover(db, retirement, root, child);
+          assertEquals(1, metrics.retirementConnectionFailureCount.getCount());
+          assertEquals(0, metrics.getMetricRegistry().counter(
+              MetricRegistry.name(MySqlNamedBlobDb.class, "NamedBlobDBConnectionFailureCount.local")).getCount());
         }
         verify(lostReply, never()).rollback();
       }
+    });
+  }
+
+  @Test
+  public void testRetirementRejectsConnectorJReconnectOptions() throws Exception {
+    withDatabase((db, named) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      BlobId child = blob(BlobId.BlobDataType.DATACHUNK);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      for (String option : Arrays.asList("autoReconnect", "autoReconnectForPools", "reconnectAtTxEnd")) {
+        MysqlDataSource unsafeSource = source(db.unwrap(MysqlDataSource.class).getDatabaseName());
+        unsafeSource.setUrl(unsafeSource.getUrl() + "?" + option + "=true");
+        try (MySqlNamedBlobDb unsafe = namedDb(unsafeSource);
+            MySqlNamedBlobDb.Retirement retirement = unsafe.prepareRetirement("account", "container", NAME,
+                () -> Collections.singletonMap(1L,
+                    new NamedBlobManifestStore.PendingVersion(root, 1, Collections.singleton(child).iterator())))) {
+          try {
+            retirement.publish();
+            fail("Accepted a writer with " + option);
+          } catch (SQLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("fixed physical MySQL session"));
+          }
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced"));
     });
   }
 

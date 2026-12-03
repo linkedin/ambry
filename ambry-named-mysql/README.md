@@ -12,6 +12,7 @@ Preparation, publication, and receipt checks block; run them off the event loop.
 handle on all paths: while it is open, a second request is rejected as unavailable. The 32 MiB limit is on encoded child
 bytes, not peak heap: allow for encoding buffers, supplier memory, and JDBC packet buffers. Publication or confirmation
 can also occupy one connection from the same pool as ordinary requests, outside the transaction executor.
+`RetirementWriterBusyCount` records admission rejections; use it with heap and writer load before changing concurrency.
 
 Use the same handle to publish, to check its receipt after an uncertain result, and to retry. Each call checks out an
 idle, autocommit `REPEATABLE READ` session from the configured local writer pool and starts a fresh transaction.
@@ -20,6 +21,7 @@ caps socket reads at five seconds and restores the previous timeout before retur
 pool-wide `socketTimeout` for retirement. Socket or communications failures discard the checkout without a rollback
 attempt; an interrupted commit is still an unknown outcome. Configure bounded pool checkout and descriptor fetches.
 The read timeout is not an end-to-end deadline, and closing the handle does not interrupt an active call.
+`RetirementConnectionFailureCount` tracks retirement transport failures separately from ordinary named DB connections.
 
 A matching receipt confirms the commit; it does not authorize cleanup. No match means the commit was not observed, not
 that it rolled back. A replay whose read snapshot predates a concurrent commit can still reject if replacements now
@@ -50,6 +52,10 @@ Connector/J 8.0.21 with client-side prepared statements rejected a synthetic 32 
 the measured query exceeded 64 MiB before transmission. The same bytes round-tripped with server-side prepared
 statements at 64 MiB and with either mode at 128 MiB on local MySQL 8.0.46. These are tested configurations, not
 production settings. Check the client limit as well as MySQL and replication limits on each deployment.
+Measure binlog growth, replica lag, transaction size and backup growth under a representative workload. A root ID and
+hash cannot recover descriptors if the raw root expires or becomes unreadable. Storing descriptors separately would
+require keeping that object available and reconciling its lifecycle with MySQL publication. There is no manifest purge
+in this path; retention and safe removal must account for receipt recovery, replica progress and reclamation.
 
 ## Installing or resuming the migration
 
