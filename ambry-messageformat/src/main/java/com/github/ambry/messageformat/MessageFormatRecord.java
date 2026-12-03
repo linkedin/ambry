@@ -1912,10 +1912,24 @@ public class MessageFormatRecord {
      */
     public static CompositeBlobInfo deserializeMetadataContentRecord(DataInputStream stream,
         StoreKeyFactory storeKeyFactory) throws IOException {
-      List<StoreKey> keys = new ArrayList<StoreKey>();
+      return deserializeMetadataContentRecord(stream, storeKeyFactory, MetadataContentSerDe.NO_CHUNK_ID_LIMIT);
+    }
+
+    static CompositeBlobInfo deserializeMetadataContentRecord(DataInputStream stream, StoreKeyFactory storeKeyFactory,
+        int maxChunkIds) throws IOException {
       int chunkSize = stream.readInt();
       long totalSize = stream.readLong();
-      long numberOfKeys = (totalSize + chunkSize - 1) / chunkSize;
+      long numberOfKeys;
+      if (maxChunkIds == MetadataContentSerDe.NO_CHUNK_ID_LIMIT) {
+        numberOfKeys = (totalSize + chunkSize - 1) / chunkSize;
+      } else {
+        if (chunkSize <= 0 || totalSize <= 0) {
+          throw new IOException("Invalid V2 metadata chunk or total size");
+        }
+        numberOfKeys = 1 + (totalSize - 1) / chunkSize;
+        MetadataContentSerDe.checkChunkCount(numberOfKeys, maxChunkIds);
+      }
+      List<StoreKey> keys = new ArrayList<>();
       for (int i = 0; i < numberOfKeys; i++) {
         StoreKey storeKey = storeKeyFactory.getStoreKey(stream);
         keys.add(storeKey);
@@ -1998,10 +2012,16 @@ public class MessageFormatRecord {
      */
     public static CompositeBlobInfo deserializeMetadataContentRecord(DataInputStream stream,
         StoreKeyFactory storeKeyFactory) throws IOException {
-      List<Pair<StoreKey, Long>> keysAndContentSizes = new ArrayList<>();
+      return deserializeMetadataContentRecord(stream, storeKeyFactory, MetadataContentSerDe.NO_CHUNK_ID_LIMIT);
+    }
+
+    static CompositeBlobInfo deserializeMetadataContentRecord(DataInputStream stream, StoreKeyFactory storeKeyFactory,
+        int maxChunkIds) throws IOException {
       long totalSize = stream.readLong();
       long sum = 0;
       int numberOfKeys = stream.readInt();
+      MetadataContentSerDe.checkChunkCount(numberOfKeys, maxChunkIds);
+      List<Pair<StoreKey, Long>> keysAndContentSizes = new ArrayList<>();
       for (int i = 0; i < numberOfKeys; i++) {
         long contentSize = stream.readLong();
         StoreKey storeKey = storeKeyFactory.getStoreKey(stream);

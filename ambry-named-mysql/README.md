@@ -6,10 +6,25 @@ the source of the list; repeated child IDs retain their positions. Prepare the l
 manifest and retire the named versions in one transaction. A crash before commit leaves neither a manifest nor a
 retirement.
 
-Before dispatch, retain the original named-version keys, each root ID, and its ordered child IDs. If the commit reply is
-lost, check that exact request on the authoritative writer. A match confirms the commit; it does not authorize cleanup.
-No match means the commit was not observed, not that it rolled back. Retry only the original request. If the inputs are
-unavailable, stop. Never resolve the current name to reconstruct the request or fall back to the router's ordinary delete.
+`prepareRetirement` resolves the account and container once and reserves one request per named DB instance before
+invoking the descriptor supplier. Supply the exact named versions and roots, and defer descriptor work to the supplier.
+Preparation, publication, and receipt checks block; run them off the event loop. There is no payload queue. Close the
+handle on all paths: while it is open, a second request is rejected as unavailable. The 32 MiB limit is on encoded child
+bytes, not peak heap: allow for encoding buffers, supplier memory, and JDBC packet buffers. Publication or confirmation
+can also occupy one connection from the same pool as ordinary requests, outside the transaction executor.
+
+Use the same handle to publish, to check its receipt after an uncertain result, and to retry. Each call checks out an
+idle, autocommit `REPEATABLE READ` session from the configured local writer pool and starts a fresh transaction.
+Publication and confirmation require a fixed Connector/J connection with reconnect disabled. The retirement checkout
+caps socket reads at five seconds and restores the previous timeout before returning a healthy connection. Do not set a
+pool-wide `socketTimeout` for retirement. Socket or communications failures discard the checkout without a rollback
+attempt; an interrupted commit is still an unknown outcome. Configure bounded pool checkout and descriptor fetches.
+The read timeout is not an end-to-end deadline, and closing the handle does not interrupt an active call.
+
+A matching receipt confirms the commit; it does not authorize cleanup. No match means the commit was not observed, not
+that it rolled back. A replay whose read snapshot predates a concurrent commit can still reject if replacements now
+exceed the range cap; confirm again in a fresh transaction. If the original inputs are unavailable, stop. Never resolve
+the current name to reconstruct the request or use the router's ordinary delete.
 
 A reader with a saved tuple can recover the published list after a restart without fetching the original root.
 Configure the reader data source for `READ COMMITTED` or stronger on every checkout.
@@ -18,8 +33,8 @@ reference the same child; finding its ID does not authorize deletion.
 
 ## Compatibility and limits
 
-These package-private methods have no frontend caller. They require one authoritative InnoDB writer for the name range,
-soft deletes, and `REPEATABLE READ` during publication. They do not coordinate independent active-active writers.
+Retirement requires one authoritative InnoDB writer for the name range, soft deletes, and `REPEATABLE READ` during
+publication. It does not coordinate independent active-active writers.
 Publication locks the indexed range of unfenced versions, including the gap for new inserts. Every live version needs a
 matching manifest and must be READY. An elapsed legacy tombstone or expiry needs no manifest: the same transaction
 preserves its timestamp and fences it against TTL finalization, without publishing cleanup work for it. Fenced rows no
@@ -114,10 +129,26 @@ before retrying `ALTER TABLE ... ADD INDEX`; each retry rebuilds the index. Afte
   version, finalize its TTL by exact primary key, verify one row changed to READY with `deleted_ts IS NULL`, and roll
   back. Verify the fixture row is absent afterward. Never use a customer row; stop on any error.
 
-## Before enabling a caller
+## Single-object named DELETE
+
+`frontend.named.blob.retirement.namespace` defaults to empty. If set to one `account/container`, authorized native and
+S3 single-object named DELETEs for that namespace use retirement instead of the legacy named and router DELETEs. The
+writer refuses publication unless `mysql.named.blob.honor.retirement.fence` is enabled. Batch, dataset, and S3
+`versionId` DELETEs are rejected for the selected namespace; multipart aborts and raw-ID DELETEs do not use this path.
+
+The frontend uses one worker with no queue. Under the DB's admission permit, it selects exact live versions from the
+local writer, closes the selection transaction, and fetches only their root metadata by ID. The router bypasses its
+negative cache and checks the remaining child budget before allocating the decoded list. Publication rechecks the full
+name range under lock. If the commit reply is lost, the same request checks only its exact receipt. A missing or
+unreadable receipt returns an error, not success.
+
+## Before enabling publication
 
 The database operations alone are not safe to activate. In addition to the DELETE and cleaner gates below:
 
+- Provide a way to pause publication that rejects named DELETEs in the selected namespace. Clearing the namespace
+  setting restores legacy physical DELETE and is not a pause mechanism. Verify that clients and intermediaries will
+  not automatically replay ambiguous DELETEs: a new HTTP request may target a replacement.
 - After verifying the migration on every read endpoint, enable `mysql.named.blob.honor.retirement.fence` on every
   frontend before publishing any retirements. It defaults to `false`, so readers can run against the original schema.
   When enabled, ordinary and include-expired GET return `Deleted` for a fenced version even if the frontend clock is
@@ -162,8 +193,9 @@ The database operations alone are not safe to activate. In addition to the DELET
 - Admit only namespaces that will stay within the version limit **with cleanup excluded**. PUT keeps older versions:
   an initial permanent PUT and 32 overwrites can leave 33 unfenced rows. Even below the limit, a live non-composite
   version cannot supply a composite manifest. Restrict writes accordingly or reconcile history safely first.
-- Give the worker indexed discovery of committed publications or durably record the exact tuples before retirement.
-  A process-local list is lost on restart; a saved tuple is actionable only after publication.
+- Before enabling reclamation, give the worker indexed discovery of committed publications or durably record the
+  exact tuples before retirement. A process-local list is lost on restart; a saved tuple is actionable only after
+  publication.
 
 Before publishing the first manifest, route all frontend and direct named DELETE callers away from legacy DELETE for the
 enabled namespace, or reject those requests. Also exclude its account or container from `NamedBlobsCleanupRunner` on
@@ -175,5 +207,5 @@ On rollback, disable publication but retain fence-aware reads, the DELETE gate, 
 index, and published evidence. Do not send affected traffic or cleaner work to an old binary that cannot honor those
 gates.
 
-This store does not retire raw parent IDs, establish exclusive ownership of chunks, schedule cleanup, or reclaim space.
-Those steps and an ownership policy are required before wiring the public DELETE path.
+This path does not retire raw parent IDs, establish exclusive ownership of chunks, schedule cleanup, or reclaim space.
+Those are separate prerequisites for reclamation.

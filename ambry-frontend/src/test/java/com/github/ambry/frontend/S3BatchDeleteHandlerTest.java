@@ -41,6 +41,7 @@ import com.github.ambry.rest.ResponseStatus;
 import com.github.ambry.rest.RestMethod;
 import com.github.ambry.rest.RestRequest;
 import com.github.ambry.rest.RestResponseChannel;
+import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestUtils;
 import com.github.ambry.router.FutureResult;
 import com.github.ambry.router.InMemoryRouter;
@@ -52,6 +53,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -59,6 +61,7 @@ import org.junit.Test;
 
 import static com.github.ambry.frontend.s3.S3Constants.*;
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
 
 
 public class S3BatchDeleteHandlerTest {
@@ -140,6 +143,40 @@ public class S3BatchDeleteHandlerTest {
     assertEquals(response.getDeleted().get(0).getKey(), KEY_NAME);
     assertEquals(response.getErrors().get(0).toString(), new S3MessagePayload.S3ErrorObject("key-error","NotFound").toString());
     assertEquals("Mismatch on status", ResponseStatus.Ok, restResponseChannel.getStatus());
+  }
+
+  @Test
+  public void testBatchDeleteDoesNotRetireOrDeleteSelectedNamespace() throws Exception {
+    MockClusterMap clusterMap = new MockClusterMap();
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    InMemoryRouter router = mock(InMemoryRouter.class);
+    AccountAndContainerInjector injector = new AccountAndContainerInjector(ACCOUNT_SERVICE, metrics, frontendConfig);
+    SecurityService security = new FrontendTestSecurityServiceFactory().getSecurityService();
+    try (NamedBlobRetirementHandler retirement = new NamedBlobRetirementHandler(
+        account.getName() + "/" + container.getName(), db, router, clusterMap,
+        QuotaTestUtils.createDummyQuotaManager())) {
+      DeleteBlobHandler delete = new DeleteBlobHandler(router, security, null, injector, metrics, clusterMap,
+          QuotaTestUtils.createDummyQuotaManager(), ACCOUNT_SERVICE, null, retirement);
+      S3BatchDeleteHandler batch = new S3BatchDeleteHandler(delete, metrics);
+      String uri = String.format("/s3/%s/%s", account.getName(), container.getName());
+      byte[] body = ("<Delete><Object><Key>" + KEY_NAME + "</Key></Object></Delete>")
+          .getBytes(StandardCharsets.UTF_8);
+      RestRequest request = FrontendRestRequestServiceTest.createRestRequest(RestMethod.POST, uri, new JSONObject(),
+          new LinkedList<>(Arrays.asList(ByteBuffer.wrap(body), null)));
+      request.setArg(RestUtils.InternalKeys.REQUEST_PATH,
+          RequestPath.parse(request, frontendConfig.pathPrefixesToRemove, CLUSTER_NAME));
+      FutureResult<ReadableStreamChannel> future = new FutureResult<>();
+      batch.handle(request, new MockRestResponseChannel(), future::done);
+      try (ReadableStreamChannel response = future.get(5, TimeUnit.SECONDS)) {
+        ByteBuffer xml = ((ByteBufferReadableStreamChannel) response).getContent();
+        S3MessagePayload.DeleteResult result = new XmlMapper().readValue(xml.array(), S3MessagePayload.DeleteResult.class);
+        assertTrue(result.getDeleted() == null || result.getDeleted().isEmpty());
+        assertEquals(1, result.getErrors().size());
+        assertEquals(new S3MessagePayload.S3ErrorObject(KEY_NAME, RestServiceErrorCode.NotAllowed.toString()).toString(),
+            result.getErrors().get(0).toString());
+      }
+      verifyNoInteractions(db, router);
+    }
   }
 
   @Test

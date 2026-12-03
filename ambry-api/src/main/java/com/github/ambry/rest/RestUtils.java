@@ -523,6 +523,7 @@ public class RestUtils {
      * The internal header to determine if the delete request is coming from a dataset deletion.
      */
     public static final String DATASET_DELETE_ENABLED = KEY_PREFIX + "dataset-delete-enabled";
+    public static final String S3_BATCH_DELETE_SUBREQUEST = KEY_PREFIX + "s3-batch-delete-subrequest";
 
 
     /**
