@@ -235,6 +235,27 @@ public class NamedBlobManifestStoreIntegrationTest {
   }
 
   @Test
+  public void testWiredRetirementRejectsInvalidDescriptorsBeforePublication() throws Exception {
+    withDatabase((db, unused) -> {
+      BlobId root = blob(BlobId.BlobDataType.METADATA);
+      insertNamed(db, 1, root, NamedBlobState.READY);
+      StoreKeyFactory keyFactory = mock(StoreKeyFactory.class);
+      when(keyFactory.getStoreKey(root.getID())).thenReturn(root);
+      Container container = fixtureAccounts().getAccountById(ACCOUNT).getContainerById(CONTAINER);
+      try (MySqlNamedBlobDb named = fenceAwareWriter(db)) {
+        try {
+          named.retire(container, NAME, keyFactory, (selected, limit) -> Collections.singletonList(selected));
+          fail("A root must not be accepted as its own descriptor");
+        } catch (RestServiceException failure) {
+          assertEquals(RestServiceErrorCode.Conflict, failure.getErrorCode());
+        }
+      }
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
+      assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blobs_v2 WHERE retirement_fenced"));
+    });
+  }
+
+  @Test
   public void testWiredRetirementDoesNotTreatJdbcDataExceptionDuringCommitAsConflict() throws Exception {
     withDatabase((db, unused) -> {
       BlobId root = blob(BlobId.BlobDataType.METADATA);

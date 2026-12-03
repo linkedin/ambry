@@ -517,9 +517,16 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     }
     boolean prepared = false;
     try {
-      Retirement retirement = new Retirement(writer,
-          NamedBlobManifestStore.prepare(container.getParentAccountId(), container.getId(), blobName,
-              input.load(writer)));
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending = input.load(writer);
+      Retirement retirement;
+      try {
+        retirement = new Retirement(writer,
+            NamedBlobManifestStore.prepare(container.getParentAccountId(), container.getId(), blobName, pending));
+      } catch (SQLDataException invalidDescriptors) {
+        // Only preparation's own validation failures are conflicts; loader and JDBC failures are not.
+        throw new RestServiceException("Named blob descriptors cannot be retired", invalidDescriptors,
+            RestServiceErrorCode.Conflict);
+      }
       prepared = true;
       return retirement;
     } finally {
