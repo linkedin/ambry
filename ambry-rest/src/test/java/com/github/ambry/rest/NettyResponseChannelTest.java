@@ -552,14 +552,52 @@ public class NettyResponseChannelTest {
       EmbeddedChannel channel = createEmbeddedChannel();
       channel.writeInbound(request);
 
-      // pull but discard response
-      channel.readOutbound();
+      HttpResponse response = channel.readOutbound();
+      try {
+        assertEquals("Unexpected HTTP status code for " + expectedResponseStatus,
+            expectedResponseStatus.getStatusCode(), response.status().code());
+      } finally {
+        ReferenceCountUtil.release(response);
+        channel.finishAndReleaseAll();
+      }
       assertFalse("Channel not closed on the server", channel.isActive());
     }
     // check if all the ResponseStatus codes were recognized.
     String metricName = MetricRegistry.name(NettyResponseChannel.class, "UnknownResponseStatusCount");
     long metricCount = MockNettyMessageProcessor.METRIC_REGISTRY.getCounters().get(metricName).getCount();
     assertEquals("Some of the ResponseStatus codes were not recognized", 0, metricCount);
+  }
+
+  /**
+   * Verifies that {@link ResponseStatus#NotImplemented} maps to HTTP 501 and increments its dedicated counter without
+   * polluting {@code InternalServerErrorCount} or {@code UnknownResponseStatusCount}.
+   */
+  @Test
+  public void testNotImplementedStatusAndMetrics() {
+    HttpRequest request = createRequestWithHeaders(HttpMethod.GET, TestingUri.SetStatus.toString());
+    request.headers().set(MockNettyMessageProcessor.STATUS_HEADER_NAME, ResponseStatus.NotImplemented);
+    HttpUtil.setKeepAlive(request, false);
+    EmbeddedChannel channel = createEmbeddedChannel();
+    MockNettyMessageProcessor processor = channel.pipeline().get(MockNettyMessageProcessor.class);
+    long notImplementedBefore = processor.getNettyMetrics().notImplementedErrorCount.getCount();
+    long internalServerErrorBefore = processor.getNettyMetrics().internalServerErrorCount.getCount();
+    long unknownStatusBefore = processor.getNettyMetrics().unknownResponseStatusCount.getCount();
+
+    channel.writeInbound(request);
+    HttpResponse response = channel.readOutbound();
+    try {
+      assertEquals("Unexpected response status", HttpResponseStatus.NOT_IMPLEMENTED, response.status());
+    } finally {
+      ReferenceCountUtil.release(response);
+      channel.finishAndReleaseAll();
+    }
+    assertFalse("Channel not closed on the server", channel.isActive());
+    assertEquals("NotImplementedErrorCount should increment by 1", notImplementedBefore + 1,
+        processor.getNettyMetrics().notImplementedErrorCount.getCount());
+    assertEquals("InternalServerErrorCount should not increment for 501", internalServerErrorBefore,
+        processor.getNettyMetrics().internalServerErrorCount.getCount());
+    assertEquals("UnknownResponseStatusCount should not increment for 501", unknownStatusBefore,
+        processor.getNettyMetrics().unknownResponseStatusCount.getCount());
   }
 
   /**
@@ -972,10 +1010,11 @@ public class NettyResponseChannelTest {
     ResponseStatus[] statuses = {ResponseStatus.Ok, ResponseStatus.Created, ResponseStatus.Accepted,
         ResponseStatus.NoContent, ResponseStatus.PartialContent, ResponseStatus.NotModified, ResponseStatus.BadRequest,
         ResponseStatus.Unauthorized, ResponseStatus.Forbidden, ResponseStatus.NotFound, ResponseStatus.TooManyRequests,
-        ResponseStatus.InternalServerError, ResponseStatus.ServiceUnavailable, ResponseStatus.InsufficientCapacity};
+        ResponseStatus.InternalServerError, ResponseStatus.NotImplemented, ResponseStatus.ServiceUnavailable,
+        ResponseStatus.InsufficientCapacity};
     String[] populations = {"Successful", "Successful", "Successful", "Successful", "Successful", "Successful",
         "ClientError", "ClientError", "ClientError", "ClientError", "ClientError", "ServerError", "ServerError",
-        "ServerError"};
+        "ServerError", "ServerError"};
     for (int i = 0; i < statuses.length; i++) {
       for (HttpMethod method : new HttpMethod[]{HttpMethod.GET, HttpMethod.HEAD}) {
         EmbeddedChannel channel = createEmbeddedChannel();
