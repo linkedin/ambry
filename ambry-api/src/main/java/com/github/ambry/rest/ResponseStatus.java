@@ -122,6 +122,11 @@ public enum ResponseStatus {
   InternalServerError(500),
 
   /**
+   * 501 - Server does not support the functionality required to fulfill the request.
+   */
+  NotImplemented(501),
+
+  /**
    * 503 - Service is unavailable
    */
   ServiceUnavailable(503),
