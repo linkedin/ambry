@@ -1744,6 +1744,31 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
     assertEquals(0, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
   }
 
+  @Test
+  public void testNamedDeleteChunkShadowReportsMissingRootAmongVersions() throws Exception {
+    AtomicReference<List<String>> roots = new AtomicReference<>();
+    AtomicInteger deleted = new AtomicInteger();
+    MockServerLayout layout = new MockServerLayout(mockClusterMap);
+    setUpNamedDeleteChunkShadow(roots, layout, 1, deleted);
+    String compositeRoot = putNamedDeleteShadowRoot(PUT_CONTENT_SIZE);
+    String missingRoot = new BlobId(routerConfig.routerBlobidCurrentVersion, BlobId.BlobIdType.NATIVE,
+        mockClusterMap.getLocalDatacenterId(), putBlobProperties.getAccountId(), putBlobProperties.getContainerId(),
+        mockClusterMap.getWritablePartitionIds(MockClusterMap.DEFAULT_PARTITION_CLASS).get(0), false,
+        BlobId.BlobDataType.METADATA).getID();
+    layout.getMockServers().forEach(server -> server.setErrorCodeForBlob(missingRoot, ServerErrorCode.BlobNotFound));
+    roots.set(Arrays.asList(missingRoot, compositeRoot));
+
+    deleteNamedBlobForChunkShadow("/named/account/container/blob");
+    assertTrue("The available root and its two child chunks must still be deleted",
+        checkAndSleep(3, deleted::get, AWAIT_TIMEOUT_MS));
+    assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
+    assertEquals(1, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
+    assertEquals("A missing version makes the entire observation unknown", 1,
+        routerMetrics.namedDeleteChunkShadowUnknownCount.getCount());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowChildCount.getCount());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
+  }
+
   private void setUpNamedDeleteChunkShadow(AtomicReference<List<String>> roots, MockServerLayout layout, int threshold,
       AtomicInteger deleted) throws Exception {
     maxPutChunkSize = PUT_CONTENT_SIZE / 2;
