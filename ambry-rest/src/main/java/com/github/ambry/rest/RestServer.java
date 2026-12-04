@@ -38,6 +38,7 @@ import io.netty.channel.ChannelHandler;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -291,6 +292,16 @@ public class RestServer {
       logger.info("RestServer start took {} ms", startupTime);
       restServerMetrics.restServerStartTimeInMs.update(startupTime);
     }
+  }
+
+  /**
+   * Gate a planned stop while the server is still running. Call from a deployment control thread, not a Netty event
+   * loop or a worker needed to complete admitted requests. Wait for success before starting {@link #shutdown()};
+   * do not stop on timeout or interruption.
+   * @see RestRequestService#drainNamedBlobRetirement(long, TimeUnit)
+   */
+  public boolean drainNamedBlobRetirement(long timeout, TimeUnit unit) throws InterruptedException {
+    return restRequestService.drainNamedBlobRetirement(timeout, unit);
   }
 
   /**

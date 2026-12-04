@@ -59,6 +59,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -107,6 +109,7 @@ class NettyResponseChannel implements RestResponseChannel {
   private final AtomicLong chunksToWriteCount = new AtomicLong(0);
 
   private NettyRequest request = null;
+  private volatile CompletableFuture<Void> deleteWriteCompletion;
   private ChunkDispenser chunkDispenser;
   // marked as true if force close is required because close() was called.
   private volatile boolean forceClose = false;
@@ -346,6 +349,38 @@ class NettyResponseChannel implements RestResponseChannel {
         writeFuture.setFailure(exception);
       }
       completeRequest(true, true, true);
+    }
+  }
+
+  @Override
+  public synchronized CompletionStage<Void> trackResponseWriteCompletion() {
+    if (request == null || request.getRestMethod() != RestMethod.DELETE) {
+      return null;
+    }
+    if (deleteWriteCompletion != null) {
+      return deleteWriteCompletion;
+    }
+    CompletableFuture<Void> completion = new CompletableFuture<>();
+    deleteWriteCompletion = completion;
+    ChannelFuture closeFuture = ctx.channel().closeFuture();
+    ChannelFutureListener onClose = ignored -> completion.completeExceptionally(new ClosedChannelException());
+    if (closeFuture.isDone()) {
+      completion.completeExceptionally(new ClosedChannelException());
+    } else {
+      closeFuture.addListener(onClose);
+      completion.whenComplete((ignored, failure) -> closeFuture.removeListener(onClose));
+    }
+    return completion;
+  }
+
+  private void completeDeleteWrite(Throwable failure) {
+    CompletableFuture<Void> completion = deleteWriteCompletion;
+    if (completion != null) {
+      if (failure == null) {
+        completion.complete(null);
+      } else {
+        completion.completeExceptionally(failure);
+      }
     }
   }
 
@@ -928,6 +963,7 @@ class NettyResponseChannel implements RestResponseChannel {
     try {
       nettyMetrics.channelWriteError.inc();
       if (networkWriteFailed) {
+        completeDeleteWrite(cause);
         recordClientTerminationOnWriteFailure(cause, false);
       }
       Exception exception;
@@ -1258,6 +1294,7 @@ class NettyResponseChannel implements RestResponseChannel {
     public void operationComplete(ChannelProgressiveFuture future) {
       if (future.isSuccess()) {
         logger.trace("Response sending complete on channel {}", ctx.channel());
+        completeDeleteWrite(null);
         completeRequest(request == null || !request.isKeepAlive(), false, true);
       } else {
         handleChannelWriteFailure(future.cause(), true, true);
@@ -1289,6 +1326,7 @@ class NettyResponseChannel implements RestResponseChannel {
         if (finalResponseMetadata instanceof LastHttpContent) {
           // this is the case if finalResponseMetadata is a FullHttpResponse.
           // in this case there is nothing more to write.
+          completeDeleteWrite(null);
           if (!writeFuture.isDone()) {
             writeFuture.setSuccess();
             //Don't close the request when we see 100-continue in EXPECT header.
@@ -1326,6 +1364,7 @@ class NettyResponseChannel implements RestResponseChannel {
       long writeFinishTime = System.currentTimeMillis();
       long channelWriteTime = writeFinishTime - responseWriteStartTime;
       if (future.isSuccess()) {
+        completeDeleteWrite(null);
         completeRequest(!HttpUtil.isKeepAlive(finalResponseMetadata), true, true);
       } else {
         handleChannelWriteFailure(future.cause(), true, true);

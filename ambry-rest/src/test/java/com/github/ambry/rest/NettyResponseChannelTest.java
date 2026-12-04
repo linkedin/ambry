@@ -1917,6 +1917,35 @@ public class NettyResponseChannelTest {
   }
 
   /**
+   * A retirement that registers on an already closed channel must not wait for a response write.
+   */
+  @Test
+  public void testTrackDeleteResponseWriteOnClosedChannel() throws Exception {
+    EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler());
+    VerifiableProperties properties = new VerifiableProperties(new Properties());
+    NettyMetrics metrics = new NettyMetrics(new MetricRegistry());
+    NettyResponseChannel response =
+        new NettyResponseChannel(new MockChannelHandlerContext(channel), metrics, new PerformanceConfig(properties),
+            new NettyConfig(properties));
+    try {
+      HttpRequest request = createRequestWithHeaders(HttpMethod.DELETE, TestingUri.Close.toString());
+      response.setRequest(new NettyRequest(request, channel, metrics, Collections.emptySet()));
+      channel.close().sync();
+      Future<Void> completion = response.trackResponseWriteCompletion().toCompletableFuture();
+      assertTrue("Tracking must observe a completed close immediately", completion.isDone());
+      assertSame(completion, response.trackResponseWriteCompletion().toCompletableFuture());
+      try {
+        completion.get(5, TimeUnit.SECONDS);
+        fail("A closed transport must complete exceptionally");
+      } catch (ExecutionException e) {
+        assertTrue(e.getCause() instanceof ClosedChannelException);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  /**
    * Tests that writing to an inactive channel for a GET request tags the exception as a client termination,
    * while writing for a POST request keeps a bare {@link ClosedChannelException}.
    * This ensures we only reclassify client disconnects for GET streaming and don't mask server-side errors on other methods.

@@ -27,6 +27,18 @@ import org.junit.Test;
 public class FrontendConfigTest {
 
   @Test
+  public void testRetirementPauseRejectsMissingNamespace() {
+    Properties properties = new Properties();
+    properties.setProperty(FrontendConfig.NAMED_BLOB_RETIREMENT_PAUSED, "true");
+    try {
+      new FrontendConfig(new VerifiableProperties(properties));
+      Assert.fail("A pause without a configured namespace would permit legacy DELETE");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains(FrontendConfig.NAMED_BLOB_RETIREMENT_NAMESPACE));
+    }
+  }
+
+  @Test
   public void testNamedBlobCleanupContainerDelaySeconds() {
     Properties properties = new Properties();
     FrontendConfig config = new FrontendConfig(new VerifiableProperties(properties));
