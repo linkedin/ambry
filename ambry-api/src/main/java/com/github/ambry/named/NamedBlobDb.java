@@ -18,6 +18,10 @@ import com.github.ambry.account.Container;
 import com.github.ambry.frontend.Page;
 import com.github.ambry.protocol.GetOption;
 import com.github.ambry.protocol.NamedBlobState;
+import com.github.ambry.rest.RestServiceErrorCode;
+import com.github.ambry.rest.RestServiceException;
+import com.github.ambry.store.StoreKey;
+import com.github.ambry.store.StoreKeyFactory;
 import java.io.Closeable;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -107,6 +111,21 @@ public interface NamedBlobDb extends Closeable {
    *         occurred.
    */
   CompletableFuture<DeleteResult> delete(String accountName, String containerName, String blobName);
+
+  /**
+   * Retire the unfenced versions of the authorized name without deleting data. Blocks on the caller's worker.
+   * The loader must return the full ordered child list of the exact root, decoding at most the supplied limit.
+   * A publication is successful only after commit or positive confirmation of the original intent.
+   */
+  default void retire(Container container, String blobName, StoreKeyFactory keyFactory, RetirementLoader loader)
+      throws Exception {
+    throw new RestServiceException("Named retirement is unavailable", RestServiceErrorCode.ServiceUnavailable);
+  }
+
+  @FunctionalInterface
+  interface RetirementLoader {
+    List<? extends StoreKey> load(StoreKey root, int maxChildren) throws Exception;
+  }
 
   /**
    * Pull the stale blobs that need to be cleaned up

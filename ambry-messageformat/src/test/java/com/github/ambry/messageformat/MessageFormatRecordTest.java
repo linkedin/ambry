@@ -564,6 +564,8 @@ public class MessageFormatRecordTest {
     long[] totalSizes = {(long) keys.size() * chunkSizes[0], ((long) keys.size() * chunkSizes[1]) - 11};
     for (int i = 0; i < chunkSizes.length; i++) {
       ByteBuffer metadataContent = getSerializedMetadataContentV2(chunkSizes[i], totalSizes[i], keys);
+      assertEquals(keys, MetadataContentSerDe.deserializeMetadataContentRecord(metadataContent.duplicate(),
+          new MockIdFactory(), keys.size()).getKeys());
       CompositeBlobInfo compositeBlobInfo = deserializeMetadataContentV2(metadataContent, new MockIdFactory());
       Assert.assertEquals("Chunk size doesn't match", chunkSizes[i], compositeBlobInfo.getChunkSize());
       Assert.assertEquals("Total size doesn't match", totalSizes[i], compositeBlobInfo.getTotalSize());
@@ -586,6 +588,8 @@ public class MessageFormatRecordTest {
     }
 
     ByteBuffer metadataContent = getSerializedMetadataContentV3(total, keysAndContentSizes);
+    assertEquals(keys, MetadataContentSerDe.deserializeMetadataContentRecord(metadataContent.duplicate(),
+        new MockIdFactory(), keys.size()).getKeys());
     CompositeBlobInfo compositeBlobInfo = deserializeMetadataContentV3(metadataContent, new MockIdFactory());
     Assert.assertEquals("Total size doesn't match", total, compositeBlobInfo.getTotalSize());
     Assert.assertEquals("List of keys dont match", keys, compositeBlobInfo.getKeys());
@@ -597,6 +601,19 @@ public class MessageFormatRecordTest {
       Assert.assertEquals((long) keysAndContentSizes.get(i).getSecond(), list.get(i).getSize());
       Assert.assertEquals(sum, list.get(i).getOffset());
       sum += list.get(i).getSize();
+    }
+  }
+
+  @Test
+  public void testRejectsOversizedMetadataBeforeReadingChildRecords() throws Exception {
+    ByteBuffer v2 = ByteBuffer.allocate(Short.BYTES + Integer.BYTES + Long.BYTES);
+    v2.putShort(Metadata_Content_Version_V2).putInt(2).putLong(Long.MAX_VALUE);
+    ByteBuffer v3 = ByteBuffer.allocate(Short.BYTES + Long.BYTES + Integer.BYTES);
+    v3.putShort(Metadata_Content_Version_V3).putLong(1).putInt(Integer.MAX_VALUE);
+    for (ByteBuffer header : new ByteBuffer[]{v2, v3}) {
+      header.flip();
+      TestUtils.assertException(MetadataContentSerDe.ChunkCountLimitExceededException.class,
+          () -> MetadataContentSerDe.deserializeMetadataContentRecord(header, new MockIdFactory(), 1), null);
     }
   }
 

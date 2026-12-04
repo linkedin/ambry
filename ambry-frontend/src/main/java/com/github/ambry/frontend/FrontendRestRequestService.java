@@ -106,6 +106,7 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
   private TtlUpdateHandler ttlUpdateHandler;
   private CopyDatasetVersionHandler copyDatasetVersionHandler;
   private DeleteBlobHandler deleteBlobHandler;
+  private NamedBlobRetirementHandler retirementHandler;
   private DeleteDatasetHandler deleteDatasetHandler;
   private HeadBlobHandler headBlobHandler;
   private UndeleteHandler undeleteHandler;
@@ -212,9 +213,13 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
             clusterMap, quotaManager, namedBlobDb, accountService);
     copyDatasetVersionHandler =
         new CopyDatasetVersionHandler(securityService, accountService, frontendMetrics, accountAndContainerInjector);
+    if (!frontendConfig.namedBlobRetirementNamespace.isEmpty()) {
+      retirementHandler = new NamedBlobRetirementHandler(frontendConfig.namedBlobRetirementNamespace,
+          frontendConfig.namedBlobRetirementPaused, namedBlobDb, router, clusterMap, quotaManager);
+    }
     deleteBlobHandler =
         new DeleteBlobHandler(router, securityService, idConverter, accountAndContainerInjector, frontendMetrics,
-            clusterMap, quotaManager, accountService, idSigningService);
+            clusterMap, quotaManager, accountService, idSigningService, retirementHandler);
     deleteDatasetHandler =
         new DeleteDatasetHandler(securityService, accountService, frontendMetrics, accountAndContainerInjector,
             deleteBlobHandler);
@@ -297,6 +302,9 @@ class FrontendRestRequestService implements RestRequestService, RestRequestMetri
   public void shutdown() {
     long shutdownBeginTime = System.currentTimeMillis();
     isUp = false;
+    if (retirementHandler != null) {
+      retirementHandler.close();
+    }
     try {
       if (quotaManager != null) {
         quotaManager.shutdown();
