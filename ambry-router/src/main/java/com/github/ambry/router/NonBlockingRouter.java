@@ -24,6 +24,7 @@ import com.github.ambry.commons.ResponseHandler;
 import com.github.ambry.config.RouterConfig;
 import com.github.ambry.frontend.IdConverter;
 import com.github.ambry.frontend.IdConverterFactory;
+import com.github.ambry.frontend.NamedBlobPath;
 import com.github.ambry.frontend.Operations;
 import com.github.ambry.messageformat.BlobInfo;
 import com.github.ambry.messageformat.BlobProperties;
@@ -36,6 +37,7 @@ import com.github.ambry.repair.RepairRequestsDb;
 import com.github.ambry.repair.RepairRequestsDbFactory;
 import com.github.ambry.rest.RequestPath;
 import com.github.ambry.rest.RestRequest;
+import com.github.ambry.rest.RestServiceException;
 import com.github.ambry.rest.RestUtils;
 import com.github.ambry.store.StoreKey;
 import com.github.ambry.utils.Time;
@@ -46,6 +48,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
@@ -54,6 +57,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +72,7 @@ public class NonBlockingRouter implements Router {
   static final int SHUTDOWN_WAIT_MS = 10 * Time.MsPerSec;
   static final AtomicInteger correlationIdGenerator = new AtomicInteger(0);
   private static final Logger logger = LoggerFactory.getLogger(NonBlockingRouter.class);
+  static final int UNKNOWN_DELETE_CHUNK_COUNT = -1;
   final AtomicBoolean isOpen = new AtomicBoolean(true);
   private final ArrayList<OperationController> ocList;
   private final BackgroundDeleter backgroundDeleter;
@@ -566,7 +571,7 @@ public class NonBlockingRouter implements Router {
       if (blobId == null) {
         throw new IllegalArgumentException("blobId must not be null");
       }
-      proceedWithDelete(blobId, serviceId, callback, futureResult, quotaChargeCallback);
+      proceedWithDelete(blobId, serviceId, callback, futureResult, quotaChargeCallback, null);
     } else {
       try {
         String blobIdStr = getRequestPath(restRequest).getOperationOrBlobId(true);
@@ -579,8 +584,10 @@ public class NonBlockingRouter implements Router {
               callback.onCompletion(null, exception);
             } else {
               List<String> blobIds = Arrays.stream(convertedBlobId.split(",")).collect(Collectors.toList());
+              boolean observeChunks = observesNamedDelete(blobIdStr);
               if (blobIds.size() == 1) {
-                proceedWithDelete(blobIds.get(0), serviceId, callback, futureResult, quotaChargeCallback);
+                proceedWithDelete(blobIds.get(0), serviceId, callback, futureResult, quotaChargeCallback,
+                    observeChunks ? new NamedDeleteChunkShadow(1) : null);
               } else {
                 Function<Exception, Exception> allowNotFound = ex -> ex != null && ex instanceof RouterException
                     && ((RouterException) ex).getErrorCode() == RouterErrorCode.BlobDoesNotExist ? null : ex;
@@ -588,9 +595,10 @@ public class NonBlockingRouter implements Router {
                 BatchOperationCallbackTracker tracker =
                     new BatchOperationCallbackTracker(blobIds, futureResult, callback, quotaChargeCallback,
                         allowNotFound, NonBlockingRouter.this);
+                NamedDeleteChunkShadow shadow = observeChunks ? new NamedDeleteChunkShadow(blobIds.size()) : null;
                 for (String blobId : blobIds) {
                   proceedWithDelete(blobId, serviceId, tracker.getCallback(blobId),
-                      BatchOperationCallbackTracker.DUMMY_FUTURE, quotaChargeCallback);
+                      BatchOperationCallbackTracker.DUMMY_FUTURE, quotaChargeCallback, shadow);
                 }
               }
             }
@@ -605,6 +613,19 @@ public class NonBlockingRouter implements Router {
     return futureResult;
   }
 
+  private boolean observesNamedDelete(String path) {
+    String namespace = routerConfig.routerNamedDeleteChunkShadowNamespace;
+    if (namespace.isEmpty() || !RequestPath.matchesOperation(path, Operations.NAMED_BLOB)) {
+      return false;
+    }
+    try {
+      NamedBlobPath namedPath = NamedBlobPath.parse(path, Collections.emptyMap());
+      return namespace.equals(namedPath.getAccountName() + "/" + namedPath.getContainerName());
+    } catch (RestServiceException e) {
+      return false;
+    }
+  }
+
   private String removeLeadingSlashIfNeeded(String blobId) {
     return blobId.startsWith("/") ? blobId.substring(1) : blobId;
   }
@@ -613,7 +634,7 @@ public class NonBlockingRouter implements Router {
    * Helper method to perform delete once the blob Id is available.
    */
   private void proceedWithDelete(String blobId, String serviceId, Callback<Void> callback,
-      FutureResult<Void> futureResult, QuotaChargeCallback quotaChargeCallback) {
+      FutureResult<Void> futureResult, QuotaChargeCallback quotaChargeCallback, NamedDeleteChunkShadow shadow) {
     currentOperationsCount.incrementAndGet();
     routerMetrics.deleteBlobOperationRate.mark();
     routerMetrics.operationQueuingRate.mark();
@@ -628,12 +649,17 @@ public class NonBlockingRouter implements Router {
         logger.info("Blob {} is known to be missing in servers", blobId);
         RouterException routerException =
             new RouterException("DeleteOperation failed because of BlobNotFound", RouterErrorCode.BlobDoesNotExist);
+        if (shadow != null) {
+          shadow.record(UNKNOWN_DELETE_CHUNK_COUNT);
+        }
         completeOperation(futureResult, callback, null, routerException);
       } else {
         // Can skip attemptChunkDeletes if we can determine this is not a metadata blob
         boolean attemptChunkDeletes = isMaybeMetadataBlob(blobId);
-        getOperationController().deleteBlob(blobId, serviceId, futureResult,
-            new BlobOperationCallbackWrapper<>(blobId, callback), attemptChunkDeletes, quotaChargeCallback);
+        Callback<Void> deleteCallback = shadow == null ? new BlobOperationCallbackWrapper<>(blobId, callback)
+            : new NamedDeleteChunkCallback(blobId, callback, shadow);
+        getOperationController().deleteBlob(blobId, serviceId, futureResult, deleteCallback, attemptChunkDeletes,
+            quotaChargeCallback);
         if (!attemptChunkDeletes) {
           routerMetrics.skippedGetBlobCount.inc();
         }
@@ -643,6 +669,9 @@ public class NonBlockingRouter implements Router {
           new RouterException("Cannot accept operation because Router is closed", RouterErrorCode.RouterClosed);
       routerMetrics.operationDequeuingRate.mark();
       routerMetrics.onDeleteBlobError(routerException);
+      if (shadow != null) {
+        shadow.record(UNKNOWN_DELETE_CHUNK_COUNT);
+      }
       completeOperation(futureResult, callback, null, routerException);
     }
   }
@@ -854,17 +883,19 @@ public class NonBlockingRouter implements Router {
    * @param blobIdStr the original string of a {@link BlobId} which associated with the possibly composite blob.
    * @param serviceId the service ID associated with the original delete request.
    * @param quotaChargeCallback {@link QuotaChargeCallback} object for performing quota compliance checks.
+   * @param chunkCount optional observer of the result of the existing metadata read.
    */
   void initiateChunkDeletesIfAny(final String blobIdStr, final String serviceId,
-      final QuotaChargeCallback quotaChargeCallback) throws RouterException {
+      final QuotaChargeCallback quotaChargeCallback, IntConsumer chunkCount) throws RouterException {
     Callback<GetBlobResult> callback = (GetBlobResult result, Exception exception) -> {
+      int observedCount = UNKNOWN_DELETE_CHUNK_COUNT;
       if (exception != null) {
         // It is expected that these requests will not always succeed. For example, this may have been triggered by a
         // duplicate delete and the blob could have already been hard deleted, so the deserialization can fail, or the
         // blob could have been garbage collected and not found at all and so on.
         logger.trace("Encountered exception when attempting to get chunks of a possibly composite deleted blob {} ",
             blobIdStr, exception);
-      } else if (result.getBlobDataChannel() != null) {
+      } else if (result == null || result.getBlobDataChannel() != null) {
         logger.error("Unexpected result returned by background get operation to fetch chunk ids.");
       } else if (result.getBlobChunkIds() != null) {
         List<StoreKey> blobChunkIds = result.getBlobChunkIds();
@@ -878,14 +909,22 @@ public class NonBlockingRouter implements Router {
           logger.trace("Initiating delete of chunk blob: {}", storeKey);
           deleteRequests.add(new BackgroundDeleteRequest(storeKey, serviceId, quotaChargeCallback));
         }
+        if (deleteRequests.size() == blobChunkIds.size()) {
+          observedCount = blobChunkIds.size();
+        }
         initiateBackgroundDeletes(deleteRequests);
         if (blobMetadataCache != null) {
           boolean deleteResult = blobMetadataCache.deleteObject(blobIdStr);
           logger.debug("[{}] Issued delete-metadata for blobId = {}, reason = Background delete operation, result = {}",
               blobMetadataCache.getCacheId(), blobIdStr, deleteResult);
         }
+      } else {
+        observedCount = 0;
       }
       currentBackgroundOperationsCount.decrementAndGet();
+      if (chunkCount != null) {
+        chunkCount.accept(observedCount);
+      }
     };
 
     currentOperationsCount.incrementAndGet();
@@ -1154,6 +1193,63 @@ public class NonBlockingRouter implements Router {
       }
       if (callback != null) {
         callback.onCompletion(result, exception);
+      }
+    }
+  }
+
+  final class NamedDeleteChunkCallback extends BlobOperationCallbackWrapper<Void> {
+    private final NamedDeleteChunkShadow shadow;
+    private final AtomicBoolean recorded = new AtomicBoolean();
+
+    private NamedDeleteChunkCallback(String blobId, Callback<Void> callback, NamedDeleteChunkShadow shadow) {
+      super(blobId, callback);
+      this.shadow = shadow;
+    }
+
+    void record(int count) {
+      if (recorded.compareAndSet(false, true)) {
+        shadow.record(count);
+      }
+    }
+
+    @Override
+    public void onCompletion(Void result, Exception exception) {
+      if (exception != null) {
+        record(UNKNOWN_DELETE_CHUNK_COUNT);
+      }
+      super.onCompletion(result, exception);
+    }
+  }
+
+  private final class NamedDeleteChunkShadow {
+    private int remaining;
+    private long childCount;
+
+    private NamedDeleteChunkShadow(int roots) {
+      remaining = roots;
+      routerMetrics.namedDeleteChunkShadowStartedCount.inc();
+    }
+
+    private synchronized void record(int count) {
+      if (remaining == 0) {
+        return;
+      }
+      try {
+        if (count == UNKNOWN_DELETE_CHUNK_COUNT) {
+          remaining = 0;
+          routerMetrics.namedDeleteChunkShadowUnknownCount.inc();
+        } else {
+          childCount += count;
+          if (--remaining == 0) {
+            if (childCount > routerConfig.routerNamedDeleteChunkShadowThreshold) {
+              routerMetrics.namedDeleteChunkShadowAboveThresholdCount.inc();
+            }
+            routerMetrics.namedDeleteChunkShadowChildCount.update(childCount);
+          }
+        }
+      } catch (RuntimeException e) {
+        // An observation must not fail the root delete or prevent a child cascade.
+        logger.warn("Could not record named DELETE chunk observation", e);
       }
     }
   }

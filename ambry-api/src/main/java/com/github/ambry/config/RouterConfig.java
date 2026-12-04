@@ -125,6 +125,8 @@ public class RouterConfig {
       "router.cross.colo.request.to.dc.with.most.replicas";
   public static final String ROUTER_BACKGROUND_DELETER_MAX_CONCURRENT_OPERATIONS =
       "router.background.deleter.max.concurrent.operations";
+  public static final String ROUTER_NAMED_DELETE_CHUNK_SHADOW_NAMESPACE = "router.named.delete.chunk.shadow.namespace";
+  public static final String ROUTER_NAMED_DELETE_CHUNK_SHADOW_THRESHOLD = "router.named.delete.chunk.shadow.threshold";
   public static final String OPERATION_CONTROLLER = "router.operation.controller";
   public static final String ROUTER_REQUEST_HANDLER_NUM_OF_THREADS = "router.request.handler.num.of.threads";
   public static final String ROUTER_STORE_KEY_CONVERTER_FACTORY = "router.store.key.converter.factory";
@@ -627,6 +629,16 @@ public class RouterConfig {
   @Default("0")
   public final int routerBackgroundDeleterMaxConcurrentOperations;
 
+  /** Exact {@code account/container} to observe on legacy named DELETE. Empty disables observation. */
+  @Config(ROUTER_NAMED_DELETE_CHUNK_SHADOW_NAMESPACE)
+  @Default("")
+  public final String routerNamedDeleteChunkShadowNamespace;
+
+  /** Report how many observed named deletes exceed this many child descriptors. Does not affect deletion. */
+  @Config(ROUTER_NAMED_DELETE_CHUNK_SHADOW_THRESHOLD)
+  @Default("1000")
+  public final int routerNamedDeleteChunkShadowThreshold;
+
   /**
    * Name of the operation controller class to use.
    */
@@ -944,6 +956,10 @@ public class RouterConfig {
     routerBackgroundDeleterMaxConcurrentOperations =
         verifiableProperties.getIntInRange(ROUTER_BACKGROUND_DELETER_MAX_CONCURRENT_OPERATIONS, 0, 0,
             Integer.MAX_VALUE);
+    routerNamedDeleteChunkShadowNamespace =
+        verifiableProperties.getString(ROUTER_NAMED_DELETE_CHUNK_SHADOW_NAMESPACE, "");
+    routerNamedDeleteChunkShadowThreshold =
+        verifiableProperties.getIntInRange(ROUTER_NAMED_DELETE_CHUNK_SHADOW_THRESHOLD, 1000, 0, Integer.MAX_VALUE);
     operationController =
         verifiableProperties.getString(OPERATION_CONTROLLER, "com.github.ambry.router.OperationController");
     routerNotFoundCacheTtlInMs = verifiableProperties.getLongInRange(ROUTER_NOT_FOUND_CACHE_TTL_IN_MS, 15 * 1000L, 0,

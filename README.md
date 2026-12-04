@@ -100,6 +100,23 @@ Other features of interest include:
 * **Time To Live (TTL)**: During `POST`, a TTL in seconds can be provided through the addition of a header named `x-ambry-ttl`. This means that Ambry will stop serving the blob after the TTL has expired. On `GET`, expired blobs behave the same way as deleted blobs.
 * **Private**: During `POST`, providing a header named `x-ambry-private` with the value `true` will mark the blob as private. API behavior can be configured based on whether a blob is public or private.
 
+## Named DELETE chunk-count observation
+
+Set `router.named.delete.chunk.shadow.namespace` to one exact `account/container` to observe legacy named DELETEs.
+The empty default disables observation. `router.named.delete.chunk.shadow.threshold` defaults to 1000 and counts
+observations **strictly above** the threshold. Neither setting changes the DELETE path, response, or cleanup.
+
+The router sums child descriptors across the roots returned by legacy name resolution, reusing metadata reads that
+DELETE already performs. Simple roots contribute zero. This measures the legacy root set (which can include previously
+deleted versions), not a future retirement selection or proof that chunks were reclaimed. S3 batch DELETEs are counted
+per object, not per HTTP request. Requests that fail before root dispatch are excluded.
+
+Under `NonBlockingRouter`, compare `NamedDeleteChunkShadowAboveThresholdCount` with the observation count of
+`NamedDeleteChunkShadowChildCount` to get the share of **known** observations over the cutoff. Compare those completed
+observations plus `NamedDeleteChunkShadowUnknownCount` with `NamedDeleteChunkShadowStartedCount` for coverage.
+Unavailable roots or metadata are unknown, not zero; observations can finish after the HTTP response, or be lost on
+restart. Combine data only from frontends using the same namespace and threshold.
+
 ## Testing
 >**WARNING**: Tests currently can take upwards of 40 minutes to run
 

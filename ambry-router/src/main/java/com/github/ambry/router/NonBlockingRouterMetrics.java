@@ -140,6 +140,10 @@ public class NonBlockingRouterMetrics {
   public final Counter backgroundDeleterExceptionCount;
   public final Counter backgroundDeleterSubmitFailureCount;
   public final Counter backgroundDeleterNullChunkIdCount;
+  public final Counter namedDeleteChunkShadowStartedCount;
+  public final Counter namedDeleteChunkShadowUnknownCount;
+  public final Counter namedDeleteChunkShadowAboveThresholdCount;
+  public final Histogram namedDeleteChunkShadowChildCount;
   public final Counter namedBlobMetadataExistsButStorageNotFoundCount;
   public final Counter operationAbortCount;
   public final Counter routerRequestErrorCount;
@@ -522,6 +526,14 @@ public class NonBlockingRouterMetrics {
         metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "BackgroundDeleterSubmitFailureCount"));
     backgroundDeleterNullChunkIdCount =
         metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "BackgroundDeleterNullChunkIdCount"));
+    namedDeleteChunkShadowStartedCount =
+        metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowStartedCount"));
+    namedDeleteChunkShadowUnknownCount =
+        metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowUnknownCount"));
+    namedDeleteChunkShadowAboveThresholdCount = metricRegistry.counter(
+        MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowAboveThresholdCount"));
+    namedDeleteChunkShadowChildCount =
+        metricRegistry.histogram(MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowChildCount"));
     putBlobCRCMismatchCount =
         metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "PutBlobCRCMismatchCount"));
 
