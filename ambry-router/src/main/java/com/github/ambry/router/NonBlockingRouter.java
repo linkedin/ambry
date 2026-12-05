@@ -73,6 +73,7 @@ public class NonBlockingRouter implements Router {
   static final AtomicInteger correlationIdGenerator = new AtomicInteger(0);
   private static final Logger logger = LoggerFactory.getLogger(NonBlockingRouter.class);
   static final int UNKNOWN_DELETE_CHUNK_COUNT = -1;
+  private static final int NOT_FOUND_DELETE_CHUNK_COUNT = -2;
   final AtomicBoolean isOpen = new AtomicBoolean(true);
   private final ArrayList<OperationController> ocList;
   private final BackgroundDeleter backgroundDeleter;
@@ -650,7 +651,7 @@ public class NonBlockingRouter implements Router {
         RouterException routerException =
             new RouterException("DeleteOperation failed because of BlobNotFound", RouterErrorCode.BlobDoesNotExist);
         if (shadow != null) {
-          shadow.record(UNKNOWN_DELETE_CHUNK_COUNT);
+          shadow.record(NOT_FOUND_DELETE_CHUNK_COUNT);
         }
         completeOperation(futureResult, callback, null, routerException);
       } else {
@@ -890,6 +891,9 @@ public class NonBlockingRouter implements Router {
     Callback<GetBlobResult> callback = (GetBlobResult result, Exception exception) -> {
       int observedCount = UNKNOWN_DELETE_CHUNK_COUNT;
       if (exception != null) {
+        if (chunkCount != null) {
+          observedCount = failedDeleteChunkCount(exception);
+        }
         // It is expected that these requests will not always succeed. For example, this may have been triggered by a
         // duplicate delete and the blob could have already been hard deleted, so the deserialization can fail, or the
         // blob could have been garbage collected and not found at all and so on.
@@ -1197,6 +1201,12 @@ public class NonBlockingRouter implements Router {
     }
   }
 
+  private static int failedDeleteChunkCount(Exception exception) {
+    return exception instanceof RouterException
+        && ((RouterException) exception).getErrorCode() == RouterErrorCode.BlobDoesNotExist
+        ? NOT_FOUND_DELETE_CHUNK_COUNT : UNKNOWN_DELETE_CHUNK_COUNT;
+  }
+
   final class NamedDeleteChunkCallback extends BlobOperationCallbackWrapper<Void> {
     private final NamedDeleteChunkShadow shadow;
     private final AtomicBoolean recorded = new AtomicBoolean();
@@ -1215,7 +1225,7 @@ public class NonBlockingRouter implements Router {
     @Override
     public void onCompletion(Void result, Exception exception) {
       if (exception != null) {
-        record(UNKNOWN_DELETE_CHUNK_COUNT);
+        record(failedDeleteChunkCount(exception));
       }
       super.onCompletion(result, exception);
     }
@@ -1224,6 +1234,7 @@ public class NonBlockingRouter implements Router {
   private final class NamedDeleteChunkShadow {
     private int remaining;
     private long childCount;
+    private boolean rootNotFound;
 
     private NamedDeleteChunkShadow(int roots) {
       remaining = roots;
@@ -1239,10 +1250,17 @@ public class NonBlockingRouter implements Router {
           remaining = 0;
           routerMetrics.namedDeleteChunkShadowUnknownCount.inc();
         } else {
-          childCount += count;
+          if (count == NOT_FOUND_DELETE_CHUNK_COUNT) {
+            rootNotFound = true;
+          } else {
+            childCount += count;
+          }
           if (--remaining == 0) {
             if (childCount > routerConfig.routerNamedDeleteChunkShadowThreshold) {
               routerMetrics.namedDeleteChunkShadowAboveThresholdCount.inc();
+            }
+            if (rootNotFound) {
+              routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.inc();
             }
             routerMetrics.namedDeleteChunkShadowChildCount.update(childCount);
           }

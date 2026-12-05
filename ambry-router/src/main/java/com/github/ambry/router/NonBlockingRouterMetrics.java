@@ -142,6 +142,7 @@ public class NonBlockingRouterMetrics {
   public final Counter backgroundDeleterNullChunkIdCount;
   public final Counter namedDeleteChunkShadowStartedCount;
   public final Counter namedDeleteChunkShadowUnknownCount;
+  public final Counter namedDeleteChunkShadowKnownWithNotFoundCount;
   public final Counter namedDeleteChunkShadowAboveThresholdCount;
   public final Histogram namedDeleteChunkShadowChildCount;
   public final Counter namedBlobMetadataExistsButStorageNotFoundCount;
@@ -530,6 +531,8 @@ public class NonBlockingRouterMetrics {
         metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowStartedCount"));
     namedDeleteChunkShadowUnknownCount =
         metricRegistry.counter(MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowUnknownCount"));
+    namedDeleteChunkShadowKnownWithNotFoundCount = metricRegistry.counter(
+        MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowKnownWithNotFoundCount"));
     namedDeleteChunkShadowAboveThresholdCount = metricRegistry.counter(
         MetricRegistry.name(NonBlockingRouter.class, "NamedDeleteChunkShadowAboveThresholdCount"));
     namedDeleteChunkShadowChildCount =
