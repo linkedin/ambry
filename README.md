@@ -109,13 +109,15 @@ observations **strictly above** the threshold. Neither setting changes the DELET
 The router sums child descriptors across the roots returned by legacy name resolution, reusing metadata reads that
 DELETE already performs. Simple roots contribute zero. This measures the legacy root set (which can include previously
 deleted versions), not a future retirement selection or proof that chunks were reclaimed. S3 batch DELETEs are counted
-per object, not per HTTP request. Requests that fail before root dispatch are excluded.
+per object, not per HTTP request. Observation starts after successful name resolution. A cached not-found result or a
+closed router counts as unknown even when no root DELETE is sent to storage.
 
-Under `NonBlockingRouter`, compare `NamedDeleteChunkShadowAboveThresholdCount` with the observation count of
-`NamedDeleteChunkShadowChildCount` to get the share of **known** observations over the cutoff. Compare those completed
-observations plus `NamedDeleteChunkShadowUnknownCount` with `NamedDeleteChunkShadowStartedCount` for coverage.
-Unavailable roots or metadata are unknown, not zero; observations can finish after the HTTP response, or be lost on
-restart. Combine data only from frontends using the same namespace and threshold.
+Under `NonBlockingRouter`, divide `NamedDeleteChunkShadowAboveThresholdCount` by the sample count of
+`NamedDeleteChunkShadowChildCount` to get the share of **known** observations over the cutoff. Report it alongside the
+known, unknown (`NamedDeleteChunkShadowUnknownCount`), and incomplete shares of `NamedDeleteChunkShadowStartedCount`. An
+observation is incomplete until it is known or unknown; it can finish after the HTTP response or be lost on restart.
+Unavailable roots or metadata are unknown, not zero. Combine data only from frontends using the same namespace and
+threshold, and allow time for in-flight observations to finish when comparing counter changes.
 
 ## Testing
 >**WARNING**: Tests currently can take upwards of 40 minutes to run
