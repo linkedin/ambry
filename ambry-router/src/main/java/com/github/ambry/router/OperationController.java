@@ -262,14 +262,22 @@ public class OperationController implements Runnable {
     try {
       deleteManager.submitDeleteBlobOperation(blobIdStr, serviceId, futureResult,
           (Void result, Exception exception) -> {
+            NonBlockingRouter.NamedDeleteChunkCallback shadow = callback instanceof NonBlockingRouter.NamedDeleteChunkCallback
+                ? (NonBlockingRouter.NamedDeleteChunkCallback) callback : null;
             if (exception == null && attemptChunkDeletes) {
               try {
-                nonBlockingRouter.initiateChunkDeletesIfAny(blobIdStr, serviceId, quotaChargeCallback);
+                nonBlockingRouter.initiateChunkDeletesIfAny(blobIdStr, serviceId, quotaChargeCallback,
+                    shadow == null ? null : shadow::record);
               } catch (RouterException e) {
+                if (shadow != null) {
+                  shadow.record(NonBlockingRouter.UNKNOWN_DELETE_CHUNK_COUNT);
+                }
                 logger.warn(
                     "RouterException for same reason should have been thrown by submitDeleteBlobOperation() and no callback should be triggered.",
                     e);
               }
+            } else if (exception == null && shadow != null) {
+              shadow.record(0);
             }
             if (callback != null) {
               callback.onCompletion(result, exception);

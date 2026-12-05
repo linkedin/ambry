@@ -1665,6 +1665,8 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
       Assert.assertEquals("The delete service ID should match the expected value", deleteServiceId,
           receivedDeleteServiceId.get());
       Assert.assertEquals("Get should have been skipped", NUM_VERSIONS, routerMetrics.skippedGetBlobCount.getCount());
+      assertEquals("Shadow observation should be off by default", 0,
+          routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
 
       // Now try to get the blob ids, expected not found
       for (String blobId : blobIds) {
@@ -1683,6 +1685,153 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
         Assert.assertEquals("All operations should have completed", 0, router.getOperationsCount());
       }
     }
+  }
+
+  @Test
+  public void testNamedDeleteChunkShadowCountsAcrossRoots() throws Exception {
+    int threshold = 4;
+    AtomicReference<List<String>> roots = new AtomicReference<>();
+    AtomicInteger deleted = new AtomicInteger();
+    MockServerLayout layout = new MockServerLayout(mockClusterMap);
+    setUpNamedDeleteChunkShadow(roots, layout, threshold, deleted);
+    int observations = 0;
+    for (int[] sizes : new int[][]{{1}, {PUT_CONTENT_SIZE, PUT_CONTENT_SIZE, 1},
+        {PUT_CONTENT_SIZE, PUT_CONTENT_SIZE * 3 / 2}}) {
+      List<String> blobIds = new ArrayList<>();
+      for (int size : sizes) {
+        blobIds.add(putNamedDeleteShadowRoot(size));
+      }
+      roots.set(blobIds);
+      // Exercise S3 request normalization as well as native named DELETE.
+      deleteNamedBlobForChunkShadow(sizes.length == 2 ? "/s3/account/container/blob" : "/named/account/container/blob");
+      awaitNamedDeleteChunkShadowSamples(++observations);
+      assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
+    }
+    assertEquals(3, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowUnknownCount.getCount());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.getCount());
+    assertEquals(1, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
+    assertArrayEquals(new long[]{0, threshold, threshold + 1}, routerMetrics.namedDeleteChunkShadowChildCount
+        .getSnapshot().getValues());
+    assertEquals("Delete the six roots and the nine child chunks", 15, deleted.get());
+
+    roots.set(Collections.singletonList(putNamedDeleteShadowRoot(PUT_CONTENT_SIZE)));
+    deleteNamedBlobForChunkShadow("/named/account/container-other/blob");
+    assertTrue("The other container's root and two chunks are still deleted",
+        checkAndSleep(18, deleted::get, AWAIT_TIMEOUT_MS));
+    assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
+    assertEquals("Another container must not add observations", 3,
+        routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
+  }
+
+  @Test
+  public void testNamedDeleteChunkShadowReportsUnreadableMetadata() throws Exception {
+    checkNamedDeleteChunkShadowMetadataFailure(ServerErrorCode.DiskUnavailable, false);
+  }
+
+  @Test
+  public void testNamedDeleteChunkShadowCountsMissingMetadataAsZero() throws Exception {
+    checkNamedDeleteChunkShadowMetadataFailure(ServerErrorCode.BlobNotFound, true);
+  }
+
+  private void checkNamedDeleteChunkShadowMetadataFailure(ServerErrorCode error, boolean notFound) throws Exception {
+    AtomicReference<List<String>> roots = new AtomicReference<>();
+    AtomicInteger deleted = new AtomicInteger();
+    MockServerLayout layout = new MockServerLayout(mockClusterMap);
+    setUpNamedDeleteChunkShadow(roots, layout, 1, deleted);
+    roots.set(Collections.singletonList(putNamedDeleteShadowRoot(PUT_CONTENT_SIZE)));
+    layout.getMockServers().forEach(server -> server.setServerErrorsByType(RequestOrResponseType.GetRequest,
+        Collections.nCopies(16, error)));
+
+    deleteNamedBlobForChunkShadow("/named/account/container/blob");
+    if (notFound) {
+      awaitNamedDeleteChunkShadowSamples(1);
+    } else {
+      assertTrue(checkAndSleep(1L, routerMetrics.namedDeleteChunkShadowUnknownCount::getCount, AWAIT_TIMEOUT_MS));
+    }
+    assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
+    assertEquals("The root DELETE succeeds without a cascade", 1, deleted.get());
+    assertEquals(1, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
+    assertEquals(notFound ? 0 : 1, routerMetrics.namedDeleteChunkShadowUnknownCount.getCount());
+    assertEquals(notFound ? 1 : 0, routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.getCount());
+    assertArrayEquals(notFound ? new long[]{0} : new long[0],
+        routerMetrics.namedDeleteChunkShadowChildCount.getSnapshot().getValues());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
+  }
+
+  @Test
+  public void testNamedDeleteChunkShadowReportsMissingRootAmongVersions() throws Exception {
+    AtomicReference<List<String>> roots = new AtomicReference<>();
+    AtomicInteger deleted = new AtomicInteger();
+    MockServerLayout layout = new MockServerLayout(mockClusterMap);
+    setUpNamedDeleteChunkShadow(roots, layout, 1, deleted);
+    String compositeRoot = putNamedDeleteShadowRoot(PUT_CONTENT_SIZE);
+    String missingRoot = new BlobId(routerConfig.routerBlobidCurrentVersion, BlobId.BlobIdType.NATIVE,
+        mockClusterMap.getLocalDatacenterId(), putBlobProperties.getAccountId(), putBlobProperties.getContainerId(),
+        mockClusterMap.getWritablePartitionIds(MockClusterMap.DEFAULT_PARTITION_CLASS).get(0), false,
+        BlobId.BlobDataType.METADATA).getID();
+    layout.getMockServers().forEach(server -> server.setErrorCodeForBlob(missingRoot, ServerErrorCode.BlobNotFound));
+    assertNull(router.getNotFoundCache().getIfPresent(missingRoot));
+    roots.set(Arrays.asList(missingRoot, compositeRoot));
+    deleteNamedBlobForChunkShadow("/named/account/container/blob");
+    assertEquals(Boolean.TRUE, router.getNotFoundCache().getIfPresent(missingRoot));
+    awaitNamedDeleteChunkShadowSamples(1);
+
+    roots.set(Arrays.asList(missingRoot, putNamedDeleteShadowRoot(PUT_CONTENT_SIZE)));
+    deleteNamedBlobForChunkShadow("/named/account/container/blob");
+    awaitNamedDeleteChunkShadowSamples(2);
+    assertTrue("Both available roots and their child chunks must still be deleted",
+        checkAndSleep(6, deleted::get, AWAIT_TIMEOUT_MS));
+    assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
+    assertEquals(2, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
+    assertEquals(0, routerMetrics.namedDeleteChunkShadowUnknownCount.getCount());
+    assertEquals(2, routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.getCount());
+    assertArrayEquals(new long[]{2, 2}, routerMetrics.namedDeleteChunkShadowChildCount.getSnapshot().getValues());
+    assertEquals(2, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
+  }
+
+  private void awaitNamedDeleteChunkShadowSamples(int expected) throws InterruptedException {
+    // The histogram count can advance before the reservoir contains the sample.
+    assertTrue("Expected " + expected + " shadow histogram samples", checkAndSleep(
+        () -> routerMetrics.namedDeleteChunkShadowChildCount.getSnapshot().size() == expected, AWAIT_TIMEOUT_MS));
+  }
+
+  private void setUpNamedDeleteChunkShadow(AtomicReference<List<String>> roots, MockServerLayout layout, int threshold,
+      AtomicInteger deleted) throws Exception {
+    maxPutChunkSize = PUT_CONTENT_SIZE / 2;
+    Properties props = getNonBlockingRouterProperties(localDcName);
+    props.setProperty(RouterConfig.ROUTER_NAMED_DELETE_CHUNK_SHADOW_NAMESPACE, "account/container");
+    props.setProperty(RouterConfig.ROUTER_NAMED_DELETE_CHUNK_SHADOW_THRESHOLD, Integer.toString(threshold));
+    IdConverterFactory factory = mock(IdConverterFactory.class);
+    IdConverter converter = mock(IdConverter.class);
+    when(factory.getIdConverter()).thenReturn(converter);
+    when(converter.convert(any(RestRequest.class), anyString(), isNull(), any())).thenAnswer(invocation -> {
+      Callback<String> callback = invocation.getArgument(3);
+      String converted = String.join(",", roots.get());
+      callback.onCompletion(converted, null);
+      return CompletableFuture.completedFuture(converted);
+    });
+    setRouterWithIdConverterFactory(props, layout, new LoggingNotificationSystem() {
+      @Override
+      public void onBlobDeleted(String blobId, String serviceId, Account account, Container container) {
+        deleted.incrementAndGet();
+      }
+    }, factory);
+  }
+
+  private String putNamedDeleteShadowRoot(int size) throws Exception {
+    setOperationParams(size, TTL_SECS);
+    return router.putBlob(putBlobProperties, putUserMetadata, putChannel, new PutBlobOptionsBuilder().build())
+        .get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+  }
+
+  private void deleteNamedBlobForChunkShadow(String uri) throws Exception {
+    JSONObject request = new JSONObject().put(MockRestRequest.REST_METHOD_KEY, RestMethod.DELETE.name())
+        .put(MockRestRequest.URI_KEY, uri);
+    MockRestRequest restRequest = new MockRestRequest(request, null);
+    restRequest.setArg(RestUtils.InternalKeys.REQUEST_PATH,
+        RequestPath.parse(restRequest, Collections.emptyList(), null));
+    router.deleteBlob(restRequest, null, "delete-service", null, null).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
   }
 
   /**

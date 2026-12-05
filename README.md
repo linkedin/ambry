@@ -100,6 +100,27 @@ Other features of interest include:
 * **Time To Live (TTL)**: During `POST`, a TTL in seconds can be provided through the addition of a header named `x-ambry-ttl`. This means that Ambry will stop serving the blob after the TTL has expired. On `GET`, expired blobs behave the same way as deleted blobs.
 * **Private**: During `POST`, providing a header named `x-ambry-private` with the value `true` will mark the blob as private. API behavior can be configured based on whether a blob is public or private.
 
+## Named DELETE chunk-count observation
+
+Set `router.named.delete.chunk.shadow.namespace` to one exact `account/container` to observe legacy named DELETEs.
+The empty default disables observation. `router.named.delete.chunk.shadow.threshold` defaults to 1000 and counts
+observations **strictly above** the threshold. Neither setting changes the DELETE path, response, or cleanup.
+
+The router estimates legacy DELETE fan-out using the existing root DELETEs and metadata reads. Simple roots and
+explicit not-found outcomes from the root DELETE, metadata read, or cache contribute zero: no cascade is scheduled for
+that root on this attempt. This does not prove that the root never had children. The legacy root set can include
+previously deleted versions and does not describe a future retirement selection or prove reclamation. S3 batch DELETEs
+are counted per object, not per HTTP request. Observation starts after successful name resolution, even if a cached
+not-found result or a closed router prevents a root DELETE from being sent to storage.
+
+Under `NonBlockingRouter`, divide `NamedDeleteChunkShadowAboveThresholdCount` by the sample count of
+`NamedDeleteChunkShadowChildCount` to get the share of **known** observations over the cutoff. Report it alongside the
+known, unknown (`NamedDeleteChunkShadowUnknownCount`), and incomplete shares of `NamedDeleteChunkShadowStartedCount`.
+`NamedDeleteChunkShadowKnownWithNotFoundCount` counts known observations with at least one not-found root. A timeout,
+closed router, or other failure to determine the fan-out makes the whole observation unknown. Observations can finish
+after the HTTP response or be lost on restart. Combine data only from frontends using the same namespace, threshold,
+and observation semantics, and allow time for in-flight observations to finish when comparing counter changes.
+
 ## Testing
 >**WARNING**: Tests currently can take upwards of 40 minutes to run
 
