@@ -590,8 +590,7 @@ public class NonBlockingRouter implements Router {
                 proceedWithDelete(blobIds.get(0), serviceId, callback, futureResult, quotaChargeCallback,
                     observeChunks ? new NamedDeleteChunkShadow(1) : null);
               } else {
-                Function<Exception, Exception> allowNotFound = ex -> ex != null && ex instanceof RouterException
-                    && ((RouterException) ex).getErrorCode() == RouterErrorCode.BlobDoesNotExist ? null : ex;
+                Function<Exception, Exception> allowNotFound = ex -> isBlobNotFound(ex) ? null : ex;
 
                 BatchOperationCallbackTracker tracker =
                     new BatchOperationCallbackTracker(blobIds, futureResult, callback, quotaChargeCallback,
@@ -1191,8 +1190,7 @@ public class NonBlockingRouter implements Router {
     @Override
     public void onCompletion(T result, Exception exception) {
       // If blob doesn't exist, add it to notFoundCache to avoid querying server nodes again.
-      if (exception instanceof RouterException && ((RouterException) exception).getErrorCode()
-          .equals(RouterErrorCode.BlobDoesNotExist)) {
+      if (isBlobNotFound(exception)) {
         notFoundCache.put(blobId, true);
       }
       if (callback != null) {
@@ -1201,10 +1199,13 @@ public class NonBlockingRouter implements Router {
     }
   }
 
-  private static int failedDeleteChunkCount(Exception exception) {
+  private static boolean isBlobNotFound(Exception exception) {
     return exception instanceof RouterException
-        && ((RouterException) exception).getErrorCode() == RouterErrorCode.BlobDoesNotExist
-        ? NOT_FOUND_DELETE_CHUNK_COUNT : UNKNOWN_DELETE_CHUNK_COUNT;
+        && ((RouterException) exception).getErrorCode() == RouterErrorCode.BlobDoesNotExist;
+  }
+
+  private static int failedDeleteChunkCount(Exception exception) {
+    return isBlobNotFound(exception) ? NOT_FOUND_DELETE_CHUNK_COUNT : UNKNOWN_DELETE_CHUNK_COUNT;
   }
 
   final class NamedDeleteChunkCallback extends BlobOperationCallbackWrapper<Void> {
@@ -1249,22 +1250,23 @@ public class NonBlockingRouter implements Router {
         if (count == UNKNOWN_DELETE_CHUNK_COUNT) {
           remaining = 0;
           routerMetrics.namedDeleteChunkShadowUnknownCount.inc();
-        } else {
-          if (count == NOT_FOUND_DELETE_CHUNK_COUNT) {
-            rootNotFound = true;
-          } else {
-            childCount += count;
-          }
-          if (--remaining == 0) {
-            if (childCount > routerConfig.routerNamedDeleteChunkShadowThreshold) {
-              routerMetrics.namedDeleteChunkShadowAboveThresholdCount.inc();
-            }
-            if (rootNotFound) {
-              routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.inc();
-            }
-            routerMetrics.namedDeleteChunkShadowChildCount.update(childCount);
-          }
+          return;
         }
+        if (count == NOT_FOUND_DELETE_CHUNK_COUNT) {
+          rootNotFound = true;
+        } else {
+          childCount += count;
+        }
+        if (--remaining != 0) {
+          return;
+        }
+        if (childCount > routerConfig.routerNamedDeleteChunkShadowThreshold) {
+          routerMetrics.namedDeleteChunkShadowAboveThresholdCount.inc();
+        }
+        if (rootNotFound) {
+          routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.inc();
+        }
+        routerMetrics.namedDeleteChunkShadowChildCount.update(childCount);
       } catch (RuntimeException e) {
         // An observation must not fail the root delete or prevent a child cascade.
         logger.warn("Could not record named DELETE chunk observation", e);

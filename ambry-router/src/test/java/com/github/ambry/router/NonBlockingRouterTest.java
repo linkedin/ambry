@@ -1704,8 +1704,7 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
       roots.set(blobIds);
       // Exercise S3 request normalization as well as native named DELETE.
       deleteNamedBlobForChunkShadow(sizes.length == 2 ? "/s3/account/container/blob" : "/named/account/container/blob");
-      assertTrue(checkAndSleep((long) ++observations, routerMetrics.namedDeleteChunkShadowChildCount::getCount,
-          AWAIT_TIMEOUT_MS));
+      awaitNamedDeleteChunkShadowSamples(++observations);
       assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
     }
     assertEquals(3, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
@@ -1745,8 +1744,11 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
         Collections.nCopies(16, error)));
 
     deleteNamedBlobForChunkShadow("/named/account/container/blob");
-    assertTrue(checkAndSleep(() -> routerMetrics.namedDeleteChunkShadowUnknownCount.getCount()
-        + routerMetrics.namedDeleteChunkShadowChildCount.getCount() == 1, AWAIT_TIMEOUT_MS));
+    if (notFound) {
+      awaitNamedDeleteChunkShadowSamples(1);
+    } else {
+      assertTrue(checkAndSleep(1L, routerMetrics.namedDeleteChunkShadowUnknownCount::getCount, AWAIT_TIMEOUT_MS));
+    }
     assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
     assertEquals("The root DELETE succeeds without a cascade", 1, deleted.get());
     assertEquals(1, routerMetrics.namedDeleteChunkShadowStartedCount.getCount());
@@ -1773,11 +1775,11 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
     roots.set(Arrays.asList(missingRoot, compositeRoot));
     deleteNamedBlobForChunkShadow("/named/account/container/blob");
     assertEquals(Boolean.TRUE, router.getNotFoundCache().getIfPresent(missingRoot));
-    assertTrue(checkAndSleep(1L, routerMetrics.namedDeleteChunkShadowChildCount::getCount, AWAIT_TIMEOUT_MS));
+    awaitNamedDeleteChunkShadowSamples(1);
 
     roots.set(Arrays.asList(missingRoot, putNamedDeleteShadowRoot(PUT_CONTENT_SIZE)));
     deleteNamedBlobForChunkShadow("/named/account/container/blob");
-    assertTrue(checkAndSleep(2L, routerMetrics.namedDeleteChunkShadowChildCount::getCount, AWAIT_TIMEOUT_MS));
+    awaitNamedDeleteChunkShadowSamples(2);
     assertTrue("Both available roots and their child chunks must still be deleted",
         checkAndSleep(6, deleted::get, AWAIT_TIMEOUT_MS));
     assertTrue(checkAndSleep(() -> router.getOperationsCount() == 0, AWAIT_TIMEOUT_MS));
@@ -1786,6 +1788,12 @@ public class NonBlockingRouterTest extends NonBlockingRouterTestBase {
     assertEquals(2, routerMetrics.namedDeleteChunkShadowKnownWithNotFoundCount.getCount());
     assertArrayEquals(new long[]{2, 2}, routerMetrics.namedDeleteChunkShadowChildCount.getSnapshot().getValues());
     assertEquals(2, routerMetrics.namedDeleteChunkShadowAboveThresholdCount.getCount());
+  }
+
+  private void awaitNamedDeleteChunkShadowSamples(int expected) throws InterruptedException {
+    // The histogram count can advance before the reservoir contains the sample.
+    assertTrue("Expected " + expected + " shadow histogram samples", checkAndSleep(
+        () -> routerMetrics.namedDeleteChunkShadowChildCount.getSnapshot().size() == expected, AWAIT_TIMEOUT_MS));
   }
 
   private void setUpNamedDeleteChunkShadow(AtomicReference<List<String>> roots, MockServerLayout layout, int threshold,
