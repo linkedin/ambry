@@ -22,6 +22,7 @@ import com.codahale.metrics.MetricRegistry;
 import com.github.ambry.account.Account;
 import com.github.ambry.account.AccountService;
 import com.github.ambry.account.Container;
+import com.github.ambry.commons.BlobId;
 import com.github.ambry.commons.Callback;
 import com.github.ambry.commons.RetryExecutor;
 import com.github.ambry.commons.RetryPolicies;
@@ -33,6 +34,8 @@ import com.github.ambry.protocol.GetOption;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestServiceException;
+import com.github.ambry.store.StoreKey;
+import com.github.ambry.store.StoreKeyFactory;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
 import com.github.ambry.utils.Utils;
@@ -48,6 +51,7 @@ import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTransientConnectionException;
@@ -60,6 +64,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -484,10 +489,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     if (config.enableHardDelete) {
       throw new UnsupportedOperationException("Manifest retirement requires named soft delete");
     }
-    TransactionExecutor writer = transactionExecutors.get(localDatacenter);
-    if (writer == null || writer.executor.isShutdown()) {
-      throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
-    }
     Account account = accountService.getAccountByName(accountName);
     if (account == null) {
       throw new RestServiceException("Account not found: " + accountName, RestServiceErrorCode.NotFound);
@@ -496,6 +497,20 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     if (container == null) {
       throw new RestServiceException("Container not found: " + containerName, RestServiceErrorCode.NotFound);
     }
+    return prepareRetirement(container, blobName, writer -> pendingVersions.get());
+  }
+
+  @FunctionalInterface
+  private interface RetirementInput<E extends Exception> {
+    Map<Long, NamedBlobManifestStore.PendingVersion> load(TransactionExecutor writer) throws E;
+  }
+
+  private <E extends Exception> Retirement prepareRetirement(Container container, String blobName,
+      RetirementInput<E> input) throws RestServiceException, SQLException, E {
+    TransactionExecutor writer = transactionExecutors.get(localDatacenter);
+    if (writer == null || writer.executor.isShutdown()) {
+      throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
+    }
     if (!retirementSlot.tryAcquire()) {
       metricsRecoder.retirementWriterBusyCount.inc();
       throw new RestServiceException("Named retirement already in progress", RestServiceErrorCode.ServiceUnavailable);
@@ -503,13 +518,66 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     boolean prepared = false;
     try {
       Retirement retirement = new Retirement(writer,
-          NamedBlobManifestStore.prepare(account.getId(), container.getId(), blobName, pendingVersions.get()));
+          NamedBlobManifestStore.prepare(container.getParentAccountId(), container.getId(), blobName,
+              input.load(writer)));
       prepared = true;
       return retirement;
     } finally {
       if (!prepared) {
         retirementSlot.release();
       }
+    }
+  }
+
+  @Override
+  public void retire(Container container, String blobName, StoreKeyFactory keyFactory, RetirementLoader loader)
+      throws Exception {
+    if (!config.honorRetirementFence || config.enableHardDelete) {
+      throw new RestServiceException("Named retirement requires fence-aware soft delete",
+          RestServiceErrorCode.ServiceUnavailable);
+    }
+    short accountId = container.getParentAccountId();
+    short containerId = container.getId();
+    try (Retirement retirement = prepareRetirement(container, blobName, writer -> {
+      Map<Long, BlobId> roots = writer.runRetirementTransaction(
+          connection -> NamedBlobManifestStore.selectRoots(connection, accountId, containerId, blobName, keyFactory));
+      if (roots.isEmpty()) {
+        throw new RestServiceException("Named blob does not have a live version", RestServiceErrorCode.NotFound);
+      }
+      Map<Long, NamedBlobManifestStore.PendingVersion> pending = new LinkedHashMap<>();
+      int remaining = NamedBlobManifestStore.MAX_CHILDREN;
+      for (Map.Entry<Long, BlobId> entry : roots.entrySet()) {
+        if (remaining == 0) {
+          throw new SQLDataException("Too many children for named retirement");
+        }
+        List<? extends StoreKey> children = loader.load(entry.getValue(), remaining);
+        if (children == null || children.isEmpty() || children.size() > remaining) {
+          throw new SQLDataException("Invalid child list for named retirement");
+        }
+        remaining -= children.size();
+        pending.put(entry.getKey(),
+            new NamedBlobManifestStore.PendingVersion(entry.getValue(), children.size(), children.iterator()));
+      }
+      return pending;
+    })) {
+      try {
+        retirement.publish();
+      } catch (Exception publishFailure) {
+        // Never rediscover the name after a failed publish: it could already point to a replacement.
+        try {
+          if (retirement.isPublished()) {
+            return;
+          }
+        } catch (Exception confirmationFailure) {
+          if (publishFailure != confirmationFailure) {
+            publishFailure.addSuppressed(confirmationFailure);
+          }
+        }
+        throw new RestServiceException("Named retirement was not confirmed", publishFailure,
+            RestServiceErrorCode.ServiceUnavailable);
+      }
+    } catch (SQLDataException unsupported) {
+      throw new RestServiceException("Named blob history cannot be retired", unsupported, RestServiceErrorCode.Conflict);
     }
   }
 
