@@ -528,7 +528,7 @@ public class NamedBlobManifestStoreIntegrationTest {
         () -> retireOneNamed(named, NAME + " ", 7, old, children.size(), children.iterator()));
     expectDataError("Unrepresented or ineligible",
         () -> retireOne(named, 7, replacement, children.size(), children.iterator()));
-    expectDataError("Missing or unsupported child", () -> retireOne(named, 7, old, children.size(),
+    expectPreparationConflict("Missing or unsupported child", () -> retireOne(named, 7, old, children.size(),
         children.subList(0, children.size() - 1).iterator()));
     assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
 
@@ -1870,7 +1870,7 @@ public class NamedBlobManifestStoreIntegrationTest {
     withDatabase((db, named) -> {
       BlobId root = blob(BlobId.BlobDataType.METADATA);
       insertNamed(db, 1, root, NamedBlobState.READY);
-      expectDataError("Unsupported named composite capture",
+      expectPreparationConflict("Unsupported named composite capture",
           () -> retireOne(named, 1, root, MAX_CHILDREN + 1, poisonIterator()));
       assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
     });
@@ -1892,7 +1892,7 @@ public class NamedBlobManifestStoreIntegrationTest {
       Map<Long, NamedBlobManifestStore.PendingVersion> pending = new LinkedHashMap<>();
       pending.put(1L, new NamedBlobManifestStore.PendingVersion(rootA, perVersion, poisonIterator()));
       pending.put(2L, new NamedBlobManifestStore.PendingVersion(rootB, perVersion, poisonIterator()));
-      expectDataError("Mixed or oversized publication", () -> retireMany(named, pending));
+      expectPreparationConflict("Mixed or oversized publication", () -> retireMany(named, pending));
       assertEquals(0, scalar(db, "SELECT COUNT(*) FROM named_blob_manifests_v1"));
     });
   }
@@ -2001,6 +2001,18 @@ public class NamedBlobManifestStoreIntegrationTest {
       fail("Expected rejection: " + reason);
     } catch (SQLDataException expected) {
       assertTrue(expected.getMessage(), expected.getMessage().startsWith(reason));
+    }
+  }
+
+  private static void expectPreparationConflict(String reason, SqlAction action) throws Exception {
+    try {
+      action.run();
+      fail("Expected preparation conflict: " + reason);
+    } catch (RestServiceException expected) {
+      assertEquals(RestServiceErrorCode.Conflict, expected.getErrorCode());
+      Throwable cause = expected.getCause();
+      assertTrue("Expected a validation cause: " + cause, cause instanceof SQLDataException);
+      assertTrue(cause.getMessage(), cause.getMessage().startsWith(reason));
     }
   }
 }
