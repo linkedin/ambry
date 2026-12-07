@@ -209,13 +209,16 @@ public class NamedBlobDeleteHandlerTest {
     }).when(db).retire(eq(REF_CONTAINER), eq(BLOBNAME), any(), any());
     try (NamedBlobRetirementHandler retirement = retirement(db, exactRouter)) {
       DeleteBlobHandler handler = withRetirement(retirement, exactRouter);
+      String busyMetric = MetricRegistry.name(NamedBlobRetirementHandler.class, "BusyCount");
+      long busyBefore = metrics.getMetricRegistry().counter(busyMetric).getCount();
       MockRestResponseChannel response = new MockRestResponseChannel();
       CompletableFuture<Void> first = delete(handler, getDeleteRestRequest(new JSONObject(), request_path), response);
       try {
         assertTrue(loaded.await(TIMEOUT_SECS, TimeUnit.SECONDS));
         assertFalse(first.isDone());
-        assertDeleteError(RestServiceErrorCode.ServiceUnavailable,
+        assertDeleteError(RestServiceErrorCode.NamedBlobRetirementBusy,
             delete(handler, getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+        assertEquals(busyBefore + 1, metrics.getMetricRegistry().counter(busyMetric).getCount());
       } finally {
         publish.countDown();
       }
@@ -226,6 +229,20 @@ public class NamedBlobDeleteHandlerTest {
           any(QuotaChargeCallback.class));
       verifyNoMoreInteractions(db, exactRouter);
     }
+  }
+
+  @Test
+  public void testStoppedRetirementWorkerIsUnavailable() throws Exception {
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    Router unusedRouter = mock(Router.class);
+    NamedBlobRetirementHandler retirement = retirement(db, unusedRouter);
+    retirement.close();
+    String busyMetric = MetricRegistry.name(NamedBlobRetirementHandler.class, "BusyCount");
+    long busyBefore = metrics.getMetricRegistry().counter(busyMetric).getCount();
+    assertDeleteError(RestServiceErrorCode.ServiceUnavailable, delete(withRetirement(retirement, unusedRouter),
+        getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+    assertEquals(busyBefore, metrics.getMetricRegistry().counter(busyMetric).getCount());
+    verifyNoInteractions(db, unusedRouter);
   }
 
   @Test

@@ -132,9 +132,11 @@ final class NamedBlobRetirementHandler implements AutoCloseable {
         callback.onCompletion(null, failure);
       });
     } catch (RejectedExecutionException e) {
+      if (worker.isShutdown()) {
+        throw new RestServiceException("Named retirement worker is stopped", e, RestServiceErrorCode.ServiceUnavailable);
+      }
       busyCount.inc();
-      throw new RestServiceException("Named retirement worker is busy or stopped", e,
-          RestServiceErrorCode.ServiceUnavailable);
+      throw new RestServiceException("Named retirement worker is busy", e, RestServiceErrorCode.NamedBlobRetirementBusy);
     }
   }
 

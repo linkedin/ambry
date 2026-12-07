@@ -154,8 +154,10 @@ An unreadable raw root returns `503` without fencing or creating an empty manife
 establish that the children are absent. Simple roots and live `IN_PROGRESS` versions return `409` without falling
 back to physical DELETE. Verify those restrictions are compatible with the selected namespace before enabling it.
 
-Monitor `NamedBlobRetirementHandler` success, processing latency, busy rejections, unsupported request shapes,
-conflicts, unreadable roots and descriptor-read child limits. The MySQL metrics distinguish recovery by receipt,
+Monitor `NamedBlobRetirementHandler` success, processing latency, busy rejections, unsupported request shapes, conflicts,
+unreadable roots and descriptor-read child limits. A running frontend worker that rejects a request still returns `503`,
+but increments `NettyResponseChannel.NamedBlobRetirementBusyCount` instead of the generic `ServiceUnavailableErrorCount`.
+Shutdown and backend failures still use the generic counter. The MySQL metrics distinguish recovery by receipt,
 an unconfirmed publication, and child-budget exhaustion between roots. Before raising concurrency, measure busy
 rejections and retry behavior with representative bursts alongside heap, descriptor latency and writer load.
 

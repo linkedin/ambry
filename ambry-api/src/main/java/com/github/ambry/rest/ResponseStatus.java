@@ -214,6 +214,7 @@ public enum ResponseStatus {
         return RangeNotSatisfiable;
       case ServiceUnavailable:
       case HostLevelThrottled:
+      case NamedBlobRetirementBusy:
         return ServiceUnavailable;
       case TooManyRequests:
         return TooManyRequests;
