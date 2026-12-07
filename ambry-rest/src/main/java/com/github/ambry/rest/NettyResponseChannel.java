@@ -117,10 +117,6 @@ class NettyResponseChannel implements RestResponseChannel {
   // temp variable to hold the error response status which will be overwritten on responseStatus if the error response
   // was successfully sent
   private ResponseStatus errorResponseStatus = null;
-  // set alongside errorResponseStatus in getErrorResponse() when the 503 being built is a host-level-throttled
-  // drop rather than a genuine service-unavailable error, so callers can exclude it the same way
-  // serviceUnavailableErrorCount already does.
-  private boolean errorResponseIsHostLevelThrottled = false;
 
   /**
    * A {@link ChannelFutureListener} that closes the {@link Channel} which is
@@ -632,13 +628,11 @@ class NettyResponseChannel implements RestResponseChannel {
           // offline (e.g. composite router secondary/parity-check) callers hit this already-committed-response case.
           nettyMetrics.offlineInternalServerErrorOnlyCount.inc();
         } else if (errorResponseStatus == ResponseStatus.ServiceUnavailable) {
-          if (errorResponseIsHostLevelThrottled) {
-            // same as above, but the drop was host-level-throttled rather than a genuine service-unavailable
-            // failure; tracked separately, matching how hostLevelThrottledCount is kept separate from
-            // serviceUnavailableErrorCount.
+          RestServiceErrorCode code =
+              exception instanceof RestServiceException ? ((RestServiceException) exception).getErrorCode() : null;
+          if (RestServiceErrorCode.HostLevelThrottled.equals(code)) {
             nettyMetrics.offlineHostLevelThrottledOnlyCount.inc();
-          } else {
-            // same as above, but for a genuine (non-throttler-driven) 503 that never reached the wire.
+          } else if (!RestServiceErrorCode.NamedBlobRetirementBusy.equals(code)) {
             nettyMetrics.offlineServiceUnavailableOnlyCount.inc();
           }
         }
@@ -670,19 +664,17 @@ class NettyResponseChannel implements RestResponseChannel {
     RestServiceErrorCode restServiceErrorCode = null;
     String errReason = null;
     Map<String, String> errHeaders = null;
-    errorResponseIsHostLevelThrottled = false;
     if (cause instanceof RestServiceException) {
       RestServiceException restServiceException = (RestServiceException) cause;
       restServiceErrorCode = restServiceException.getErrorCode();
       errorResponseStatus = ResponseStatus.getResponseStatus(restServiceErrorCode);
-      if (restServiceErrorCode == RestServiceErrorCode.HostLevelThrottled) {
-        // Throttler drops share the 503 wire status with ServiceUnavailable but get their own
-        // counter so SLO dashboards keyed on ServiceUnavailableErrorCount (host-down / crash /
-        // shutdown signal) aren't polluted by intentional throttler-driven drops. Branching
-        // here skips the ServiceUnavailable counter increment getHttpResponseStatus would do.
+      // Admission rejections keep the 503 response but are not counted as outages.
+      if (restServiceErrorCode == RestServiceErrorCode.NamedBlobRetirementBusy) {
+        nettyMetrics.namedBlobRetirementBusyCount.inc();
+        status = HttpResponseStatus.SERVICE_UNAVAILABLE;
+      } else if (restServiceErrorCode == RestServiceErrorCode.HostLevelThrottled) {
         nettyMetrics.hostLevelThrottledCount.inc();
         status = HttpResponseStatus.SERVICE_UNAVAILABLE;
-        errorResponseIsHostLevelThrottled = true;
       } else {
         status = getHttpResponseStatus(errorResponseStatus);
       }

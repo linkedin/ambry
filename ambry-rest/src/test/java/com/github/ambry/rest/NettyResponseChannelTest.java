@@ -1015,6 +1015,34 @@ public class NettyResponseChannelTest {
   }
 
   @Test
+  public void testRetirementBusyUsesDedicated503Counter() throws Exception {
+    EmbeddedChannel channel = createEmbeddedChannel();
+    try {
+      channel.writeInbound(RestTestUtils.createRequest(HttpMethod.DELETE, "/", null));
+      MockNettyMessageProcessor processor = channel.pipeline().get(MockNettyMessageProcessor.class);
+      NettyMetrics metrics = processor.getNettyMetrics();
+      long busyBefore = metrics.namedBlobRetirementBusyCount.getCount();
+      long unavailableBefore = metrics.serviceUnavailableErrorCount.getCount();
+      long throttledBefore = metrics.hostLevelThrottledCount.getCount();
+      processor.getRestResponseChannel()
+          .onResponseComplete(new RestServiceException("Retirement worker is busy",
+              RestServiceErrorCode.NamedBlobRetirementBusy));
+      channel.runPendingTasks();
+      HttpResponse response = channel.readOutbound();
+      try {
+        assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, response.status());
+      } finally {
+        ReferenceCountUtil.release(response);
+      }
+      assertEquals(busyBefore + 1, metrics.namedBlobRetirementBusyCount.getCount());
+      assertEquals(unavailableBefore, metrics.serviceUnavailableErrorCount.getCount());
+      assertEquals(throttledBefore, metrics.hostLevelThrottledCount.getCount());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
   public void testResponseTtfbRecordsDeliveredErrors() throws Exception {
     RestServiceErrorCode[] codes = {RestServiceErrorCode.NotFound, RestServiceErrorCode.TooManyRequests,
         RestServiceErrorCode.InternalServerError, RestServiceErrorCode.ServiceUnavailable,
@@ -1043,6 +1071,8 @@ public class NettyResponseChannelTest {
         if (codes[i] == RestServiceErrorCode.HostLevelThrottled) {
           assertEquals(throttledBefore + 1, processor.getNettyMetrics().hostLevelThrottledCount.getCount());
           assertEquals(unavailableBefore, processor.getNettyMetrics().serviceUnavailableErrorCount.getCount());
+        } else if (codes[i] == RestServiceErrorCode.ServiceUnavailable) {
+          assertEquals(unavailableBefore + 1, processor.getNettyMetrics().serviceUnavailableErrorCount.getCount());
         }
       } finally {
         channel.finishAndReleaseAll();
@@ -2101,6 +2131,7 @@ public class NettyResponseChannelTest {
         return HttpResponseStatus.REQUESTED_RANGE_NOT_SATISFIABLE;
       case ServiceUnavailable:
       case HostLevelThrottled:
+      case NamedBlobRetirementBusy:
         return HttpResponseStatus.SERVICE_UNAVAILABLE;
       case TooManyRequests:
         return HttpResponseStatus.TOO_MANY_REQUESTS;

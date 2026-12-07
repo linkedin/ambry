@@ -41,6 +41,7 @@ import com.mysql.cj.jdbc.JdbcPropertySetImpl;
 import com.mysql.cj.protocol.ServerSession;
 import com.zaxxer.hikari.HikariDataSource;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -520,6 +521,14 @@ public class MySqlNamedBlobDbTest {
           () -> db.get(account.getName(), container.getName(), "blobName").get(),
           e -> Assert.assertEquals(nullState, e.getCause()));
       assertEquals("counter must not increment when SQLSTATE is null", 2L, counter.getCount());
+
+      SQLException wrappedTimeout = new SQLException("generic driver error", "S1000", new SocketTimeoutException());
+      dataSourceFactory.triggerQueryExecutionError(localDatacenter, wrappedTimeout);
+      TestUtils.assertException(ExecutionException.class,
+          () -> db.get(account.getName(), container.getName(), "blobName").get(5, TimeUnit.SECONDS),
+          e -> assertEquals(wrappedTimeout, e.getCause()));
+      assertEquals("legacy transactions must not count generic socket errors", 2L, counter.getCount());
+      assertEquals(0, metrics.retirementConnectionFailureCount.getCount());
 
       // Direct SQLNonTransientConnectionException (mimics MySQL CommunicationsException) — counts via type.
       SQLException directNonTransient = new SQLNonTransientConnectionException("communications failure");

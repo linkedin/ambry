@@ -66,6 +66,11 @@ public class Metrics {
   final Counter fenceAwarePutVersionRejectedCount;
   public final Counter namedBlobDBUpdateErrorCount;
   final Counter connectionCloseErrorCount;
+  final Counter retirementConnectionFailureCount;
+  final Counter retirementWriterBusyCount;
+  final Counter retirementReceiptRecoveredCount;
+  final Counter retirementUnconfirmedCount;
+  final Counter retirementChildBudgetExhaustedCount;
 
   /**
    * Constructor to create the Metrics.
@@ -141,6 +146,16 @@ public class Metrics {
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "NamedBlobDBUpdateErrorCount"));
     connectionCloseErrorCount =
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "ConnectionCloseErrorCount"));
+    retirementConnectionFailureCount =
+        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementConnectionFailureCount"));
+    retirementWriterBusyCount =
+        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementWriterBusyCount"));
+    retirementReceiptRecoveredCount =
+        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementReceiptRecoveredCount"));
+    retirementUnconfirmedCount =
+        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementUnconfirmedCount"));
+    retirementChildBudgetExhaustedCount = metricRegistry.counter(
+        MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementChildBudgetExhaustedCount"));
   }
 
   /**

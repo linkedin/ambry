@@ -29,16 +29,27 @@ import com.github.ambry.config.FrontendConfig;
 import com.github.ambry.config.VerifiableProperties;
 import com.github.ambry.named.NamedBlobDb;
 import com.github.ambry.named.NamedBlobDbFactory;
+import com.github.ambry.protocol.GetOption;
+import com.github.ambry.quota.QuotaChargeCallback;
+import com.github.ambry.quota.QuotaManager;
 import com.github.ambry.quota.QuotaTestUtils;
 import com.github.ambry.rest.MockRestResponseChannel;
 import com.github.ambry.rest.RequestPath;
 import com.github.ambry.rest.RestMethod;
+import com.github.ambry.rest.ResponseStatus;
 import com.github.ambry.rest.RestRequest;
 import com.github.ambry.rest.RestResponseChannel;
+import com.github.ambry.rest.RestServiceErrorCode;
 import com.github.ambry.rest.RestServiceException;
 import com.github.ambry.rest.RestUtils;
 import com.github.ambry.router.FutureResult;
+import com.github.ambry.router.GetBlobOptions;
+import com.github.ambry.router.GetBlobResult;
 import com.github.ambry.router.InMemoryRouter;
+import com.github.ambry.router.Router;
+import com.github.ambry.router.RouterErrorCode;
+import com.github.ambry.router.RouterException;
+import com.github.ambry.store.StoreKey;
 import com.github.ambry.utils.MockTime;
 import com.github.ambry.utils.TestUtils;
 import java.io.UnsupportedEncodingException;
@@ -50,11 +61,15 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
 
 
 /**
@@ -162,6 +177,147 @@ public class NamedBlobDeleteHandlerTest {
     for (String blobId : blobIds) {
       // All version of blob ids should be deleted
       assertTrue(router.getDeletedBlobs().contains(blobId));
+    }
+  }
+
+  @Test
+  public void testRetirementReadsExactRootAndWaitsForPublication() throws Exception {
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    Router exactRouter = mock(Router.class);
+    StoreKey root = mock(StoreKey.class);
+    StoreKey child = mock(StoreKey.class);
+    when(root.getID()).thenReturn("exact-root");
+    when(exactRouter.getBlob(eq("exact-root"), any(GetBlobOptions.class), isNull(), any(QuotaChargeCallback.class)))
+        .thenAnswer(call -> {
+          GetBlobOptions options = call.getArgument(1);
+          assertEquals(GetBlobOptions.OperationType.BlobChunkIds, options.getOperationType());
+          assertEquals(GetOption.Include_Expired_Blobs, options.getGetOption());
+          assertEquals(17, options.getMaxChunkIds());
+          assertTrue(options.shouldBypassNotFoundCache());
+          return CompletableFuture.completedFuture(new GetBlobResult(null, null, Collections.singletonList(child)));
+        });
+    CountDownLatch loaded = new CountDownLatch(1);
+    CountDownLatch publish = new CountDownLatch(1);
+    Thread caller = Thread.currentThread();
+    doAnswer(call -> {
+      assertNotSame(caller, Thread.currentThread());
+      NamedBlobDb.RetirementLoader loader = call.getArgument(3);
+      assertEquals(Collections.singletonList(child), loader.load(root, 17));
+      loaded.countDown();
+      assertTrue(publish.await(TIMEOUT_SECS, TimeUnit.SECONDS));
+      return null;
+    }).when(db).retire(eq(REF_CONTAINER), eq(BLOBNAME), any(), any());
+    try (NamedBlobRetirementHandler retirement = retirement(db, exactRouter)) {
+      DeleteBlobHandler handler = withRetirement(retirement, exactRouter);
+      String busyMetric = MetricRegistry.name(NamedBlobRetirementHandler.class, "BusyCount");
+      long busyBefore = metrics.getMetricRegistry().counter(busyMetric).getCount();
+      MockRestResponseChannel response = new MockRestResponseChannel();
+      CompletableFuture<Void> first = delete(handler, getDeleteRestRequest(new JSONObject(), request_path), response);
+      try {
+        assertTrue(loaded.await(TIMEOUT_SECS, TimeUnit.SECONDS));
+        assertFalse(first.isDone());
+        assertDeleteError(RestServiceErrorCode.NamedBlobRetirementBusy,
+            delete(handler, getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+        assertEquals(busyBefore + 1, metrics.getMetricRegistry().counter(busyMetric).getCount());
+      } finally {
+        publish.countDown();
+      }
+      first.get(TIMEOUT_SECS, TimeUnit.SECONDS);
+      assertEquals(ResponseStatus.Accepted, response.getStatus());
+      verify(db).retire(eq(REF_CONTAINER), eq(BLOBNAME), any(), any());
+      verify(exactRouter).getBlob(eq("exact-root"), any(GetBlobOptions.class), isNull(),
+          any(QuotaChargeCallback.class));
+      verifyNoMoreInteractions(db, exactRouter);
+    }
+  }
+
+  @Test
+  public void testStoppedRetirementWorkerIsUnavailable() throws Exception {
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    Router unusedRouter = mock(Router.class);
+    NamedBlobRetirementHandler retirement = retirement(db, unusedRouter);
+    retirement.close();
+    String busyMetric = MetricRegistry.name(NamedBlobRetirementHandler.class, "BusyCount");
+    long busyBefore = metrics.getMetricRegistry().counter(busyMetric).getCount();
+    assertDeleteError(RestServiceErrorCode.ServiceUnavailable, delete(withRetirement(retirement, unusedRouter),
+        getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+    assertEquals(busyBefore, metrics.getMetricRegistry().counter(busyMetric).getCount());
+    verifyNoInteractions(db, unusedRouter);
+  }
+
+  @Test
+  public void testRetirementRejectsUnsupportedDeleteShapesWithoutLegacyDelete() throws Exception {
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    Router unusedRouter = mock(Router.class);
+    try (NamedBlobRetirementHandler retirement = retirement(db, unusedRouter)) {
+      DeleteBlobHandler handler = withRetirement(retirement, unusedRouter);
+      for (String marker : Arrays.asList(RestUtils.InternalKeys.S3_BATCH_DELETE_SUBREQUEST,
+          RestUtils.InternalKeys.DATASET_DELETE_ENABLED)) {
+        RestRequest request = getDeleteRestRequest(new JSONObject(), request_path);
+        request.setArg(marker, true);
+        assertDeleteError(RestServiceErrorCode.NotAllowed, delete(handler, request, new MockRestResponseChannel()));
+      }
+      verifyNoInteractions(db, unusedRouter);
+    }
+  }
+
+  @Test
+  public void testRetirementDoesNotTreatMissingStorageAsMissingName() throws Exception {
+    NamedBlobDb db = mock(NamedBlobDb.class);
+    Router exactRouter = mock(Router.class);
+    StoreKey root = mock(StoreKey.class);
+    when(root.getID()).thenReturn("missing-root");
+    CompletableFuture<GetBlobResult> missing = new CompletableFuture<>();
+    missing.completeExceptionally(new RouterException("Missing root", RouterErrorCode.BlobDoesNotExist));
+    when(exactRouter.getBlob(eq("missing-root"), any(GetBlobOptions.class), isNull(), any(QuotaChargeCallback.class)))
+        .thenReturn(missing);
+    doAnswer(call -> {
+      ((NamedBlobDb.RetirementLoader) call.getArgument(3)).load(root, 1);
+      return null;
+    }).when(db).retire(eq(REF_CONTAINER), eq(BLOBNAME), any(), any());
+    try (NamedBlobRetirementHandler retirement = retirement(db, exactRouter)) {
+      String name = MetricRegistry.name(NamedBlobRetirementHandler.class, "UnreadableRootCount");
+      long before = metrics.getMetricRegistry().counter(name).getCount();
+      assertDeleteError(RestServiceErrorCode.ServiceUnavailable, delete(withRetirement(retirement, exactRouter),
+          getDeleteRestRequest(new JSONObject(), request_path), new MockRestResponseChannel()));
+      assertEquals(before + 1, metrics.getMetricRegistry().counter(name).getCount());
+      verify(exactRouter).getBlob(eq("missing-root"), any(GetBlobOptions.class), isNull(),
+          any(QuotaChargeCallback.class));
+      verifyNoMoreInteractions(exactRouter);
+    }
+  }
+
+  private NamedBlobRetirementHandler retirement(NamedBlobDb db, Router retirementRouter) {
+    return new NamedBlobRetirementHandler(REF_ACCOUNT.getName() + "/" + REF_CONTAINER.getName(), db,
+        retirementRouter, CLUSTER_MAP, QuotaTestUtils.createDummyQuotaManager(), metrics.getMetricRegistry());
+  }
+
+  private DeleteBlobHandler withRetirement(NamedBlobRetirementHandler retirement, Router retirementRouter) {
+    QuotaManager quota = QuotaTestUtils.createDummyQuotaManager();
+    return new DeleteBlobHandler(retirementRouter, securityServiceFactory.getSecurityService(),
+        idConverterFactory.getIdConverter(), injector, metrics, CLUSTER_MAP, quota, ACCOUNT_SERVICE, idSigningService,
+        retirement);
+  }
+
+  private static CompletableFuture<Void> delete(DeleteBlobHandler handler, RestRequest request,
+      RestResponseChannel response) throws RestServiceException {
+    CompletableFuture<Void> future = new CompletableFuture<>();
+    handler.handle(request, response, (result, failure) -> {
+      if (failure == null) {
+        future.complete(result);
+      } else {
+        future.completeExceptionally(failure);
+      }
+    });
+    return future;
+  }
+
+  private static void assertDeleteError(RestServiceErrorCode code, CompletableFuture<Void> future) throws Exception {
+    try {
+      future.get(TIMEOUT_SECS, TimeUnit.SECONDS);
+      fail("Expected " + code);
+    } catch (ExecutionException failure) {
+      assertEquals(code, ((RestServiceException) failure.getCause()).getErrorCode());
     }
   }
 

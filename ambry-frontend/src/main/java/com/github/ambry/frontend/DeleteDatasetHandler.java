@@ -126,6 +126,7 @@ public class DeleteDatasetHandler {
      */
     private Callback<Void> securityPostProcessRequestCallback() {
       return buildCallback(frontendMetrics.deleteDatasetsSecurityPostProcessRequestMetrics, securityCheckResult -> {
+        deleteBlobHandler.rejectDatasetRetirement(restRequest);
         deleteDataset();
       }, uri, LOGGER, finalCallback);
     }

@@ -42,6 +42,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Properties;
 import java.util.Random;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -52,6 +53,7 @@ import org.junit.runners.Parameterized;
 
 import static com.github.ambry.router.RouterTestHelpers.*;
 import static com.github.ambry.frontend.s3.S3MessagePayload.*;
+import static com.github.ambry.utils.TestUtils.assertException;
 
 
 /**
@@ -128,6 +130,28 @@ public class S3NonBlockingRouterTest extends NonBlockingRouterTestBase {
     GetBlobResult getChunkResult = router.getBlob(blobID,
         new GetBlobOptionsBuilder().operationType(GetBlobOptions.OperationType.BlobChunkIds).build(), null, null).get();
     List<StoreKey> chunkIds = getChunkResult.getBlobChunkIds();
+
+    router.getNotFoundCache().put(blobID, Boolean.TRUE);
+    GetBlobOptionsBuilder bounded =
+        new GetBlobOptionsBuilder().operationType(GetBlobOptions.OperationType.BlobChunkIds);
+    assertException(ExecutionException.class,
+        () -> router.getBlob(blobID, bounded.maxChunkIds(chunkIds.size()).build())
+            .get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS),
+        e -> Assert.assertEquals(RouterErrorCode.BlobDoesNotExist, ((RouterException) e.getCause()).getErrorCode()));
+    GetBlobResult fresh = router.getBlob(blobID, new GetBlobOptionsBuilder()
+            .operationType(GetBlobOptions.OperationType.BlobChunkIds).bypassNotFoundCache(true).build())
+        .get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(chunkIds, fresh.getBlobChunkIds());
+    bounded.bypassNotFoundCache(true);
+    assertException(ExecutionException.class,
+        () -> router.getBlob(blobID, bounded.maxChunkIds(chunkIds.size() - 1).build())
+            .get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS),
+        e -> Assert.assertEquals(RouterErrorCode.BlobTooLarge, ((RouterException) e.getCause()).getErrorCode()));
+    GetBlobResult exact = router.getBlob(blobID, bounded.maxChunkIds(chunkIds.size()).build())
+        .get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(chunkIds, exact.getBlobChunkIds());
+    Assert.assertNull(exact.getBlobDataChannel());
+    router.getNotFoundCache().invalidate(blobID);
 
     // verify the content, one data chunk after another
     int chunkSize = maxPutChunkSize;

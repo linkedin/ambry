@@ -4,6 +4,7 @@
  */
 package com.github.ambry.named;
 
+import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -24,11 +25,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.TreeSet;
+import java.util.TreeMap;
 import javax.sql.DataSource;
 import com.github.ambry.commons.BlobId;
 import com.github.ambry.protocol.NamedBlobState;
 import com.github.ambry.store.StoreKey;
+import com.github.ambry.store.StoreKeyFactory;
 
 /**
  * Detached evidence for one immutable root at one named version. A row in {@code named_blob_manifests_v1} exists
@@ -48,17 +50,65 @@ final class NamedBlobManifestStore {
   // Length-prefixed child descriptors: an unsigned length byte followed by 1..127 blob ID bytes, repeated for every
   // declared child. The maximum encoded body is 32 MiB before driver and protocol overhead.
   private static final int MAX_ID_BYTES = 127;
-  private static final int MAX_CHILDREN = 262144;
+  static final int MAX_CHILDREN = 262144;
   private static final int MAX_VERSIONS = 32;
   private static final String TABLE = "named_blob_manifests_v1";
   private static final String HEADER_COLUMNS =
       "account_id,container_id,blob_name,version,root_id,child_count,publication_key";
   private static final String KEY = "account_id=? AND container_id=? AND blob_name=? AND version=?";
+  private static final String SELECT_UNFENCED = "SELECT blob_name,version,blob_id,blob_state,"
+      + "(deleted_ts IS NOT NULL AND deleted_ts<=UTC_TIMESTAMP(6)) FROM named_blobs_v2"
+      + " FORCE INDEX (named_blob_unfenced_versions) WHERE account_id=? AND container_id=? AND blob_name=?"
+      + " AND retirement_fenced=FALSE ORDER BY version LIMIT ?";
 
   private final DataSource db;
 
   NamedBlobManifestStore(DataSource db) {
     this.db = Objects.requireNonNull(db, "db");
+  }
+
+  /** Read the same bounded range publication will validate under lock, without holding locks during router IO. */
+  static Map<Long, BlobId> selectRoots(Connection c, short account, short container, String name,
+      StoreKeyFactory keyFactory) throws SQLException, IOException {
+    Map<Long, BlobId> roots = new LinkedHashMap<>();
+    try (PreparedStatement s = c.prepareStatement(SELECT_UNFENCED)) {
+      bindUnfenced(s, account, container, name);
+      try (ResultSet r = s.executeQuery()) {
+        int rows = 0;
+        while (r.next()) {
+          if (++rows > MAX_VERSIONS || !name.equals(r.getString(1))) {
+            throw new RetirementConflict("Unsupported named version range");
+          }
+          if (r.getBoolean(5)) {
+            continue;
+          }
+          byte[] bytes = r.getBytes(3);
+          if (r.getInt(4) != NamedBlobState.READY.ordinal() || bytes == null || bytes.length == 0) {
+            throw new RetirementConflict("Ineligible named version");
+          }
+          StoreKey key = keyFactory.getStoreKey(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
+          if (!(key instanceof BlobId) || !Arrays.equals(bytes, key.toBytes())
+              || !isCompositeRoot((BlobId) key, account, container)) {
+            throw new RetirementConflict("Unsupported named composite capture");
+          }
+          roots.put(r.getLong(2), (BlobId) key);
+        }
+      }
+    }
+    return roots;
+  }
+
+  private static void bindUnfenced(PreparedStatement s, short account, short container, String name)
+      throws SQLException {
+    s.setInt(1, account);
+    s.setInt(2, container);
+    s.setString(3, name);
+    s.setInt(4, MAX_VERSIONS + 1);
+  }
+
+  private static boolean isCompositeRoot(BlobId root, short account, short container) {
+    return root.sizeInBytes() >= 1 && root.sizeInBytes() <= 50 && root.getAccountId() == account
+        && root.getContainerId() == container && root.getBlobDataType() == BlobId.BlobDataType.METADATA;
   }
 
   private static void requireCommittedReads(Connection c) throws SQLException {
@@ -83,36 +133,37 @@ final class NamedBlobManifestStore {
   }
 
   /**
-   * An entire publication request, fully validated and fully encoded: every iterator has already been consumed
-   * into an immutable {@code byte[]} body, and every bound (per-version and aggregate child count, root shape) has
-   * already been checked. It owns its own bytes rather than the caller's map or iterators, so it is safe to retain
-   * across an asynchronous dispatch boundary and hand to a background thread.
+   * An immutable publication request that owns its encoded bytes for publication, confirmation, and replay.
    */
   static final class PreparedRetirement {
     final short account;
     final short container;
     final String name;
-    final List<Long> requested;
-    private final Map<Long, byte[]> rootBytes;
-    private final Map<Long, String> rootIds;
-    private final Map<Long, Integer> counts;
-    private final Map<Long, byte[]> bodies;
-    private final Map<Long, byte[]> rowHashes;
+    private final Map<Long, PreparedVersion> versions;
     private final byte[] intentToken;
 
-    private PreparedRetirement(short account, short container, String name, List<Long> requested,
-        Map<Long, byte[]> rootBytes, Map<Long, String> rootIds, Map<Long, Integer> counts, Map<Long, byte[]> bodies,
-        Map<Long, byte[]> rowHashes, byte[] intentToken) {
+    private PreparedRetirement(short account, short container, String name, Map<Long, PreparedVersion> versions) {
       this.account = account;
       this.container = container;
       this.name = name;
-      this.requested = Collections.unmodifiableList(requested);
-      this.rootBytes = Collections.unmodifiableMap(rootBytes);
-      this.rootIds = Collections.unmodifiableMap(rootIds);
-      this.counts = Collections.unmodifiableMap(counts);
-      this.bodies = Collections.unmodifiableMap(bodies);
-      this.rowHashes = Collections.unmodifiableMap(rowHashes);
-      this.intentToken = intentToken;
+      this.versions = Collections.unmodifiableMap(versions);
+      this.intentToken = intentToken(name, versions);
+    }
+  }
+
+  private static final class PreparedVersion {
+    private final byte[] root;
+    private final int count;
+    private final byte[] body;
+    private final byte[] hash;
+
+    private PreparedVersion(short account, short container, String name, long version, PendingVersion pending)
+        throws SQLException {
+      root = pending.root.toBytes();
+      count = pending.expected;
+      body = encode(pending.descriptors, count, root);
+      hash = hash(account, container, name, version, count,
+          Base64.getUrlEncoder().withoutPadding().encodeToString(root), body);
     }
   }
 
@@ -139,32 +190,10 @@ final class NamedBlobManifestStore {
 
   private static void bindKey(PreparedStatement s, short account, short container, String name, long version)
       throws SQLException {
-    bindKey(s, account, container, name, version, 1);
-  }
-
-  private static void bindKey(PreparedStatement s, short account, short container, String name, long version, int at)
-      throws SQLException {
-    s.setInt(at, account);
-    s.setInt(at + 1, container);
-    s.setString(at + 2, name);
-    s.setLong(at + 3, version);
-  }
-
-  static void checkManifestCount(List<Long> versions) {
-    if (versions == null || versions.isEmpty() || versions.size() > MAX_VERSIONS) {
-      throw new IllegalArgumentException("Invalid number of manifests");
-    }
-  }
-
-  static List<Long> canonicalVersions(List<Long> versions) {
-    checkManifestCount(versions);
-    TreeSet<Long> sorted = new TreeSet<>();
-    for (Long version : versions) {
-      if (version == null || !sorted.add(version)) {
-        throw new IllegalArgumentException("Expected distinct canonical manifest versions");
-      }
-    }
-    return new ArrayList<>(sorted);
+    s.setInt(1, account);
+    s.setInt(2, container);
+    s.setString(3, name);
+    s.setLong(4, version);
   }
 
   /**
@@ -172,8 +201,7 @@ final class NamedBlobManifestStore {
    * exactly what will be published. Every declared bound -- per-version child count, aggregate child count across
    * the whole request, root shape -- is checked purely against caller-supplied values before a single iterator is
    * touched, a payload is encoded, or a connection is opened: a doomed oversized request never reads or hashes a
-   * byte. The result owns its own encoded bytes and holds no reference to {@code pending}, so it is safe to retain
-   * and hand to another thread for asynchronous publication.
+   * byte. The result holds no reference to {@code pending} or its iterators.
    */
   static PreparedRetirement prepare(short account, short container, String name, Map<Long, PendingVersion> pending)
       throws SQLException {
@@ -181,22 +209,27 @@ final class NamedBlobManifestStore {
       throw new SQLDataException("Unsupported named composite capture");
     }
     Objects.requireNonNull(pending, "pending");
-    List<Long> requested = canonicalVersions(new ArrayList<>(pending.keySet()));
-
-    long totalDeclared = 0;
-    Map<Long, Integer> counts = new LinkedHashMap<>();
-    for (long version : requested) {
-      PendingVersion p = pending.get(version);
-      if (p == null) {
-        throw new IllegalArgumentException("Missing pending descriptors for version " + version);
+    // Copy both key and value, not Map.Entry references that may continue to reflect changes to the caller's map.
+    Map<Long, PendingVersion> captured = new TreeMap<>();
+    for (Map.Entry<Long, PendingVersion> entry : pending.entrySet()) {
+      Long version = entry.getKey();
+      PendingVersion input = entry.getValue();
+      if (captured.size() >= MAX_VERSIONS) {
+        throw new IllegalArgumentException("Invalid number of manifests");
       }
+      if (version == null || input == null || captured.putIfAbsent(version, input) != null) {
+        throw new IllegalArgumentException("Invalid pending manifest versions");
+      }
+    }
+    if (captured.isEmpty()) {
+      throw new IllegalArgumentException("Invalid number of manifests");
+    }
+    long totalDeclared = 0;
+    for (PendingVersion p : captured.values()) {
       BlobId root = p.root;
-      if (p.expected < 1 || p.expected > MAX_CHILDREN || root.sizeInBytes() < 1 || root.sizeInBytes() > 50
-          || root.getAccountId() != account || root.getContainerId() != container
-          || root.getBlobDataType() != BlobId.BlobDataType.METADATA) {
+      if (p.expected < 1 || p.expected > MAX_CHILDREN || !isCompositeRoot(root, account, container)) {
         throw new SQLDataException("Unsupported named composite capture");
       }
-      counts.put(version, p.expected);
       totalDeclared += p.expected;
     }
     if (totalDeclared > MAX_CHILDREN) {
@@ -204,51 +237,27 @@ final class NamedBlobManifestStore {
     }
 
     // Only now, with the whole request's declared size already bounded, consume each iterator and encode its body.
-    Map<Long, byte[]> rootBytes = new LinkedHashMap<>();
-    Map<Long, String> rootIds = new LinkedHashMap<>();
-    Map<Long, byte[]> bodies = new LinkedHashMap<>();
-    Map<Long, byte[]> rowHashes = new LinkedHashMap<>();
-    for (long version : requested) {
-      PendingVersion p = pending.get(version);
-      byte[] rb = p.root.toBytes();
-      rootBytes.put(version, rb);
-      String rootId = Base64.getUrlEncoder().withoutPadding().encodeToString(rb);
-      rootIds.put(version, rootId);
-      byte[] body = encode(p.descriptors, p.expected, rb);
-      bodies.put(version, body);
-      rowHashes.put(version, hash(account, container, name, version, p.expected, rootId, body));
+    Map<Long, PreparedVersion> versions = new LinkedHashMap<>();
+    for (Map.Entry<Long, PendingVersion> entry : captured.entrySet()) {
+      long version = entry.getKey();
+      versions.put(version, new PreparedVersion(account, container, name, version, entry.getValue()));
     }
-
-    return new PreparedRetirement(account, container, name, requested, rootBytes, rootIds, counts, bodies, rowHashes,
-        intentToken(name, requested, rowHashes));
-  }
-
-  /**
-   * Validate, publish and fence this exact set of named versions in one transaction. A replay that already carries
-   * this exact content for every requested version returns successfully without resolving the name or locking the
-   * named range; anything less than all of them matching is rejected rather than partially honored.
-   */
-  static void retire(Connection c, short account, short container, String name, Map<Long, PendingVersion> pending)
-      throws SQLException {
-    retire(c, prepare(account, container, name, pending));
+    return new PreparedRetirement(account, container, name, versions);
   }
 
   /**
    * Publish and fence the given prepared request in one transaction. A pure, non-locking check for an already-
-   * complete publication runs first and never touches {@code named_blobs_v2} at all, so a legitimate replay is
-   * never blocked by the named range's own size cap, however many unrelated versions have since replaced it. Only
-   * when that check is incomplete does this lock the named range -- the same order (named_blobs_v2, then
-   * named_blob_manifests_v1) an ordinary named PUT's own AFTER INSERT/UPDATE guard uses, so neither ever waits on
-   * the other in the opposite order. Every requested version is then published by a plain {@code INSERT}, never by
-   * a locking read against a key that might not exist: only once a duplicate-key signal proves a row already
-   * exists is a locking read issued against that now-known-existing key. This keeps two unrelated publishers'
-   * concurrent inserts into the same manifest-table gap from contending on a shared gap lock at all.
+   * complete publication runs first and never touches {@code named_blobs_v2}, so a replay that sees its existing
+   * receipt is not blocked by the named range's size cap. If the receipt does not match, lock the named range before
+   * inserting manifests, in the same order as the named PUT's AFTER INSERT/UPDATE guard. Use a plain {@code INSERT}
+   * for each manifest and issue a locking read only on a duplicate key. This avoids gap locks from checking for a
+   * missing manifest and lets unrelated publishers insert into the same manifest-table gap.
    */
   static void retire(Connection c, PreparedRetirement p) throws SQLException {
     if (c.getAutoCommit() || c.getTransactionIsolation() != Connection.TRANSACTION_REPEATABLE_READ) {
       throw new IllegalStateException("Publication requires an InnoDB REPEATABLE READ transaction");
     }
-    if (fullyMatches(c, p)) {
+    if (matchesReceipt(c, p)) {
       return;
     }
 
@@ -261,22 +270,17 @@ final class NamedBlobManifestStore {
     // the unfenced range -- but never blocks a version that is already published, since that is already-settled
     // history regardless of what else now sits above it.
     boolean unrequestedLiveVersion = false;
-    try (PreparedStatement s = c.prepareStatement("SELECT blob_name,version,blob_id,blob_state,"
-        + "(deleted_ts IS NOT NULL AND deleted_ts<=UTC_TIMESTAMP(6)) FROM named_blobs_v2"
-        + " FORCE INDEX (named_blob_unfenced_versions) WHERE account_id=? AND container_id=? AND blob_name=?"
-        + " AND retirement_fenced=FALSE ORDER BY version LIMIT ? FOR UPDATE")) {
-      s.setInt(1, p.account);
-      s.setInt(2, p.container);
-      s.setString(3, p.name);
-      s.setInt(4, MAX_VERSIONS + 1);
+    try (PreparedStatement s = c.prepareStatement(SELECT_UNFENCED + " FOR UPDATE")) {
+      bindUnfenced(s, p.account, p.container, p.name);
       try (ResultSet r = s.executeQuery()) {
         int rows = 0;
         while (r.next()) {
           if (++rows > MAX_VERSIONS || !p.name.equals(r.getString(1))) {
-            throw new SQLDataException("Unsupported named version range");
+            throw new RetirementConflict("Unsupported named version range");
           }
           long version = r.getLong(2);
-          if (!p.counts.containsKey(version)) {
+          PreparedVersion expected = p.versions.get(version);
+          if (expected == null) {
             if (r.getBoolean(5)) {
               history.add(version);
             } else {
@@ -285,7 +289,7 @@ final class NamedBlobManifestStore {
             continue;
           }
           boolean eligible = r.getInt(4) == NamedBlobState.READY.ordinal() && !r.getBoolean(5)
-              && Arrays.equals(r.getBytes(3), p.rootBytes.get(version));
+              && Arrays.equals(r.getBytes(3), expected.root);
           liveMatch.put(version, eligible);
         }
       }
@@ -297,16 +301,18 @@ final class NamedBlobManifestStore {
     List<Long> freshlyPublished = new ArrayList<>();
     try (PreparedStatement insert = c.prepareStatement(
         "INSERT INTO " + TABLE + " (" + HEADER_COLUMNS + ",payload,payload_hash) VALUES (?,?,?,?,?,?,?,?,?)")) {
-      for (long version : p.requested) {
+      for (Map.Entry<Long, PreparedVersion> entry : p.versions.entrySet()) {
+        long version = entry.getKey();
+        PreparedVersion requested = entry.getValue();
         insert.setInt(1, p.account);
         insert.setInt(2, p.container);
         insert.setString(3, p.name);
         insert.setLong(4, version);
-        insert.setBytes(5, p.rootBytes.get(version));
-        insert.setInt(6, p.counts.get(version));
+        insert.setBytes(5, requested.root);
+        insert.setInt(6, requested.count);
         insert.setBytes(7, p.intentToken);
-        insert.setBytes(8, p.bodies.get(version));
-        insert.setBytes(9, p.rowHashes.get(version));
+        insert.setBytes(8, requested.body);
+        insert.setBytes(9, requested.hash);
         try {
           if (insert.executeUpdate() != 1) {
             throw new SQLDataException("Cannot publish sealed manifest");
@@ -315,13 +321,13 @@ final class NamedBlobManifestStore {
             freshlyPublished.add(version);
           } else {
             // The whole transaction -- including this uncommitted insert -- is rolled back by the caller.
-            throw new SQLDataException("Unrepresented or ineligible named version");
+            throw new RetirementConflict("Unrepresented or ineligible named version");
           }
         } catch (SQLIntegrityConstraintViolationException duplicate) {
           if (duplicate.getErrorCode() != 1062) {
             throw duplicate;
           }
-          confirmExistingMatches(c, p, version);
+          confirmExistingMatches(c, p, version, requested);
         }
       }
     }
@@ -329,8 +335,8 @@ final class NamedBlobManifestStore {
     if (freshlyPublished.isEmpty()) {
       return;
     }
-    if (freshlyPublished.size() != p.requested.size()) {
-      throw new SQLDataException("Partial manifest set");
+    if (freshlyPublished.size() != p.versions.size()) {
+      throw new RetirementConflict("Partial manifest set");
     }
     try (PreparedStatement retireRow = c.prepareStatement(
         "UPDATE named_blobs_v2 SET retirement_fenced=TRUE,deleted_ts=NULL WHERE retirement_fenced=FALSE AND " + KEY);
@@ -344,7 +350,7 @@ final class NamedBlobManifestStore {
         bindKey(retireRow, p.account, p.container, p.name, version);
         bindKey(fence, p.account, p.container, p.name, version);
         if (retireRow.executeUpdate() != 1) {
-          throw new SQLDataException("Named version is no longer eligible");
+          throw new RetirementConflict("Named version is no longer eligible");
         }
         // Only the installed fence turns the explicit NULL into a delete timestamp.
         try (ResultSet r = fence.executeQuery()) {
@@ -360,41 +366,48 @@ final class NamedBlobManifestStore {
    * A row proven to already exist by a duplicate-key signal must carry exactly this request's content and this
    * request's intent, or the request is rejected rather than silently accepted or silently dropped.
    */
-  private static void confirmExistingMatches(Connection c, PreparedRetirement p, long version) throws SQLException {
+  private static void confirmExistingMatches(Connection c, PreparedRetirement p, long version,
+      PreparedVersion requested) throws SQLException {
     try (PreparedStatement s = c.prepareStatement(
         "SELECT payload_hash,publication_key FROM " + TABLE + " WHERE " + KEY + " FOR UPDATE")) {
       bindKey(s, p.account, p.container, p.name, version);
       try (ResultSet r = s.executeQuery()) {
         if (!r.next()) {
-          throw new SQLDataException("Manifest belongs to a different publication");
+          throw new RetirementConflict("Manifest belongs to a different publication");
         }
-        if (!MessageDigest.isEqual(r.getBytes(1), p.rowHashes.get(version))) {
-          throw new SQLDataException("Conflicting manifest for named version");
+        if (!MessageDigest.isEqual(r.getBytes(1), requested.hash)) {
+          throw new RetirementConflict("Conflicting manifest for named version");
         }
         if (!MessageDigest.isEqual(r.getBytes(2), p.intentToken)) {
-          throw new SQLDataException("Manifest belongs to a different publication");
+          throw new RetirementConflict("Manifest belongs to a different publication");
         }
       }
     }
   }
 
+  /** A rejection raised by our transaction body, never by JDBC or commit. */
+  static final class RetirementConflict extends SQLDataException {
+    RetirementConflict(String message) {
+      super(message);
+    }
+  }
+
   /**
-   * A pure, non-locking check for an already-complete publication: never touches {@code named_blobs_v2}, so it is
-   * never blocked by the named range's own size cap. This can under-report on a connection whose REPEATABLE READ
-   * snapshot predates a just-committed publication, but it can never over-report -- a plain read only ever shows
-   * what was truly committed -- so a false negative here only costs falling through to the slower, authoritative
-   * path below, never a wrongful success.
+   * Match the exact receipt visible to the supplied transaction without locking or reading {@code named_blobs_v2}.
+   * A transaction can see its own uncommitted writes, and an older snapshot can miss a committed receipt.
+   * To confirm publication, check in a fresh writer transaction before making any writes.
    */
-  private static boolean fullyMatches(Connection c, PreparedRetirement p) throws SQLException {
-    String placeholders = String.join(",", Collections.nCopies(p.requested.size(), "?"));
+  static boolean matchesReceipt(Connection c, PreparedRetirement p) throws SQLException {
+    String placeholders = String.join(",", Collections.nCopies(p.versions.size(), "?"));
     String sql = "SELECT blob_name,version,payload_hash,publication_key FROM " + TABLE
         + " WHERE account_id=? AND container_id=? AND blob_name=? AND version IN (" + placeholders + ")";
     try (PreparedStatement s = c.prepareStatement(sql)) {
       s.setInt(1, p.account);
       s.setInt(2, p.container);
       s.setString(3, p.name);
-      for (int i = 0; i < p.requested.size(); i++) {
-        s.setLong(i + 4, p.requested.get(i));
+      int parameter = 4;
+      for (long version : p.versions.keySet()) {
+        s.setLong(parameter++, version);
       }
       try (ResultSet r = s.executeQuery()) {
         int matched = 0;
@@ -403,13 +416,13 @@ final class NamedBlobManifestStore {
             return false;
           }
           long version = r.getLong(2);
-          if (!MessageDigest.isEqual(r.getBytes(3), p.rowHashes.get(version)) || !MessageDigest.isEqual(
+          if (!MessageDigest.isEqual(r.getBytes(3), p.versions.get(version).hash) || !MessageDigest.isEqual(
               r.getBytes(4), p.intentToken)) {
             return false;
           }
           matched++;
         }
-        return matched == p.requested.size();
+        return matched == p.versions.size();
       }
     }
   }
@@ -444,24 +457,16 @@ final class NamedBlobManifestStore {
    * grouped into this request, changes the token: two intents cannot impersonate each other merely by sharing a
    * version set or merely by sharing content.
    */
-  private static byte[] intentToken(String name, List<Long> orderedVersions, Map<Long, byte[]> rowHashes) {
+  private static byte[] intentToken(String name, Map<Long, PreparedVersion> versions) {
     MessageDigest d = sha256();
     byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
     d.update(ByteBuffer.allocate(Integer.BYTES).putInt(nameBytes.length).array());
     d.update(nameBytes);
-    for (long version : orderedVersions) {
-      d.update(ByteBuffer.allocate(Long.BYTES).putLong(version).array());
-      d.update(rowHashes.get(version));
+    for (Map.Entry<Long, PreparedVersion> entry : versions.entrySet()) {
+      d.update(ByteBuffer.allocate(Long.BYTES).putLong(entry.getKey()).array());
+      d.update(entry.getValue().hash);
     }
     return d.digest();
-  }
-
-  /** Resolve a lost commit reply from an exact, content-bound intent, without reading the name. */
-  boolean isPublished(PreparedRetirement p) throws SQLException {
-    try (Connection c = db.getConnection()) {
-      requireCommittedReads(c);
-      return fullyMatches(c, p);
-    }
   }
 
   /**

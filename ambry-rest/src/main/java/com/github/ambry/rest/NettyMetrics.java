@@ -137,9 +137,10 @@ public class NettyMetrics {
   // incremented unconditionally for these, same as before; this is purely additive visibility.
   public final Counter offlineInternalServerErrorOnlyCount;
   // same as offlineInternalServerErrorOnlyCount above, but for a 503 that could not be delivered to the client.
-  // excludes host-level-throttled drops, matching how serviceUnavailableErrorCount itself excludes them.
+  // Excludes admission rejections, matching serviceUnavailableErrorCount.
   public final Counter offlineServiceUnavailableOnlyCount;
   public final Counter serviceUnavailableErrorCount;
+  public final Counter namedBlobRetirementBusyCount;
   public final Counter hostLevelThrottledCount;
   // same as offlineServiceUnavailableOnlyCount above, but specifically for host-level-throttled drops that could
   // not be delivered to the client, matching how hostLevelThrottledCount itself is tracked separately from
@@ -343,6 +344,8 @@ public class NettyMetrics {
         MetricRegistry.name(NettyResponseChannel.class, "OfflineServiceUnavailableOnlyCount"));
     serviceUnavailableErrorCount =
         metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "ServiceUnavailableErrorCount"));
+    namedBlobRetirementBusyCount =
+        metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "NamedBlobRetirementBusyCount"));
     hostLevelThrottledCount =
         metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "HostLevelThrottledCount"));
     offlineHostLevelThrottledOnlyCount = metricRegistry.counter(

@@ -32,6 +32,7 @@ import com.github.ambry.messageformat.MessageFormatFlags;
 import com.github.ambry.messageformat.MessageFormatRecord;
 import com.github.ambry.messageformat.MessageMetadata;
 import com.github.ambry.messageformat.MetadataContentSerDe;
+import com.github.ambry.messageformat.MetadataContentSerDe.ChunkCountLimitExceededException;
 import com.github.ambry.network.Port;
 import com.github.ambry.network.RequestInfo;
 import com.github.ambry.network.ResponseInfo;
@@ -47,6 +48,7 @@ import com.github.ambry.rest.RestServiceException;
 import com.github.ambry.server.ServerErrorCode;
 import com.github.ambry.store.MessageInfo;
 import com.github.ambry.store.StoreKey;
+import com.github.ambry.utils.NettyByteBufDataInputStream;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
 import io.netty.buffer.ByteBuf;
@@ -62,7 +64,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -321,7 +322,12 @@ class GetBlobOperation extends GetOperation {
           // GetManager remove this operation.
           setOperationCompleted();
           List<StoreKey> chunkIds = e == null && compositeBlobInfo != null ? compositeBlobInfo.getKeys() : null;
-          operationResult = new GetBlobResult(blobInfo, null, chunkIds);
+          if (e != null && options.getBlobOptions.hasMaxChunkIds()) {
+            operationResult = null;
+            routerMetrics.onGetBlobError(e, options, isEncrypted);
+          } else {
+            operationResult = new GetBlobResult(blobInfo, null, chunkIds);
+          }
         } else {
           // Complete the operation from the caller's perspective, so that the caller can start reading from the
           // channel if there is no exception. The operation will not be marked as complete internally as subsequent
@@ -1200,6 +1206,11 @@ class GetBlobOperation extends GetOperation {
           } else {
             try {
               processGetBlobResponse(getRequestInfo, getResponse);
+            } catch (ChunkCountLimitExceededException e) {
+              // This is a request limit, not a bad replica response. Do not retry.
+              chunkException = buildChunkException("Metadata exceeds the requested chunk ID limit", e,
+                  RouterErrorCode.BlobTooLarge);
+              chunkCompleted = true;
             } catch (IOException | MessageFormatException e) {
               // This should really not happen. Again, we do not notify the ResponseHandler responsible for failure
               // detection.
@@ -1637,26 +1648,39 @@ class GetBlobOperation extends GetOperation {
           encryptionKey = messageMetadata == null ? null : messageMetadata.getEncryptionKey();
         } else {
           BlobAll blobAll = MessageFormatRecord.deserializeBlobAll(payload, blobIdFactory);
-          BlobInfo serverBlobInfo = blobAll.getBlobInfo();
-          updateTtlIfRequired(serverBlobInfo.getBlobProperties(), messageInfo);
-          getOptions().ageAtAccessTracker.trackAgeAtAccess(serverBlobInfo.getBlobProperties().getCreationTimeInMs());
           blobData = blobAll.getBlobData();
           encryptionKey = blobAll.getBlobEncryptionKey();
-          if (Objects.isNull(encryptionKey) || options.getChunkIdsOnly) {
-            // set blobInfo iff:
-            //   1. blob is not encrypted OR,
-            //   2. getChunkIdsOnly is set.
-            // If the blob is encrypted, then the user metadata is encrypted too. So in that case,
-            // maybeProcessCallbackAndComplete() will set the appropriate value for blobInfo after decryption.
-            // In the case of getChunkIdsOnly call, we don't need the user metadata but still need blob
-            // properties to evaluate if the metadata chunk is already updated for update requests. So we allow blobInfo
-            // to be set here.
-            blobInfo = serverBlobInfo;
-            blobInfo.setLifeVersion(messageInfo.getLifeVersion());
-          } else {
-            serverBlobProperties = serverBlobInfo.getBlobProperties();
-            lifeVersion = messageInfo.getLifeVersion();
-            userMetadata = serverBlobInfo.getUserMetadata();
+          boolean bounded = options.getBlobOptions.hasMaxChunkIds();
+          try {
+            BlobInfo serverBlobInfo = blobAll.getBlobInfo();
+            BlobProperties properties = serverBlobInfo.getBlobProperties();
+            updateTtlIfRequired(properties, messageInfo);
+            getOptions().ageAtAccessTracker.trackAgeAtAccess(properties.getCreationTimeInMs());
+            if (encryptionKey == null || options.getChunkIdsOnly) {
+              // Chunk-ID callers need properties, not decrypted user metadata.
+              blobInfo = serverBlobInfo;
+              blobInfo.setLifeVersion(messageInfo.getLifeVersion());
+            } else {
+              serverBlobProperties = properties;
+              lifeVersion = messageInfo.getLifeVersion();
+              userMetadata = serverBlobInfo.getUserMetadata();
+            }
+            if (bounded) {
+              blobType = blobData.getBlobType();
+              if (blobType == BlobType.MetadataBlob) {
+                compositeBlobInfo = MetadataContentSerDe.deserializeMetadataContentRecord(blobData.content().nioBuffer(),
+                    blobIdFactory, options.getBlobOptions.getMaxChunkIds());
+              } else {
+                totalSize = blobData.getSize();
+              }
+              successfullyDeserialized = true;
+              return;
+            }
+          } finally {
+            // The metadata-only path keeps no response data. Release only copies, not borrowed Netty slices.
+            if (bounded && !(payload instanceof NettyByteBufDataInputStream)) {
+              blobData.release();
+            }
           }
         }
         blobType = blobData.getBlobType();

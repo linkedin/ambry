@@ -155,6 +155,12 @@ public enum RestServiceErrorCode {
   HostLevelThrottled,
 
   /**
+   * Admission was rejected by a running named DELETE retirement worker. Maps to HTTP 503 but is counted
+   * separately from service unavailability.
+   */
+  NamedBlobRetirementBusy,
+
+  /**
    * Application rate limit exceeded/Application quota limit exceeded.
    */
   TooManyRequests,
