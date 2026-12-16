@@ -278,6 +278,84 @@ public class FrontendRestRequestServiceTest {
   }
 
   @Test
+  public void testS3MetadataHeadersHaveEmptyBody() throws Exception {
+    Map<String, Object> headers = new HashMap<>();
+    headers.put(USER_META_DATA_HEADER_PREFIX + "x-amz-meta-color", "blue");
+    headers.put(USER_META_DATA_HEADER_PREFIX + "private", "hidden");
+    String uri = storeS3Object(new byte[]{1, 2, 3}, RestUtils.buildUserMetadata(headers));
+
+    // BlobInfo includes the object size internally, but neither metadata response contains object bytes.
+    for (SubResource resource : new SubResource[]{SubResource.BlobInfo, SubResource.UserMetadata}) {
+      MockRestResponseChannel response = new MockRestResponseChannel();
+      doOperation(createRestRequest(RestMethod.GET, uri + "/" + resource, null, null), response);
+      assertEquals(ResponseStatus.Ok, response.getStatus());
+      assertEquals("0", response.getHeader(RestUtils.Headers.CONTENT_LENGTH));
+      assertEquals(0, response.getResponseBody().length);
+      assertEquals("blue", response.getHeader("x-amz-meta-color"));
+      assertNull(response.getHeader(USER_META_DATA_HEADER_PREFIX + "private"));
+      assertNull(response.getHeader(BLOB_SIZE));
+    }
+  }
+
+  @Test
+  public void testS3BinaryMetadataUsesMetadataLength() throws Exception {
+    byte[] metadata = {7, 8};
+    String uri = storeS3Object(new byte[]{1, 2, 3}, metadata);
+    for (SubResource resource : new SubResource[]{SubResource.BlobInfo, SubResource.UserMetadata}) {
+      MockRestResponseChannel response = new MockRestResponseChannel();
+      doOperation(createRestRequest(RestMethod.GET, uri + "/" + resource, null, null), response);
+      assertEquals(ResponseStatus.Ok, response.getStatus());
+      assertEquals(OCTET_STREAM_CONTENT_TYPE, response.getHeader(CONTENT_TYPE));
+      assertEquals(String.valueOf(metadata.length), response.getHeader(RestUtils.Headers.CONTENT_LENGTH));
+      assertArrayEquals(metadata, response.getResponseBody());
+    }
+  }
+
+  @Test
+  public void testS3ConditionalGetReturnsRangeOrNotModified() throws Exception {
+    // At the chunking threshold only the S3 handler supplies Content-Length for the range.
+    int rangeLength = Math.toIntExact(frontendConfig.chunkedGetResponseThresholdInBytes);
+    byte[] content = TestUtils.getRandomBytes(rangeLength + 1);
+    String uri = storeS3Object(content, new byte[0]);
+    JSONObject stale = new JSONObject().put(IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:00 GMT").put(RANGE, "bytes=1-");
+    MockRestResponseChannel partial = new MockRestResponseChannel();
+    doOperation(createRestRequest(RestMethod.GET, uri, stale, null), partial);
+    assertEquals(ResponseStatus.PartialContent, partial.getStatus());
+    assertEquals(String.valueOf(rangeLength), partial.getHeader(RestUtils.Headers.CONTENT_LENGTH));
+    assertEquals("bytes 1-" + rangeLength + "/" + content.length, partial.getHeader(CONTENT_RANGE));
+    assertArrayEquals(Arrays.copyOfRange(content, 1, content.length), partial.getResponseBody());
+    String lastModified = partial.getHeader(LAST_MODIFIED);
+    assertNotNull(lastModified);
+
+    // A 304 omits the object size, so trying to derive its length would fail the request.
+    JSONObject headers = new JSONObject().put(IF_MODIFIED_SINCE, lastModified);
+    MockRestResponseChannel response = new MockRestResponseChannel();
+    doOperation(createRestRequest(RestMethod.GET, uri, headers, null), response);
+    assertEquals(ResponseStatus.NotModified, response.getStatus());
+    assertEquals(lastModified, response.getHeader(LAST_MODIFIED));
+    assertNull(response.getHeader(RestUtils.Headers.CONTENT_LENGTH));
+    assertEquals(0, response.getResponseBody().length);
+  }
+
+  private String storeS3Object(byte[] content, byte[] userMetadata) throws Exception {
+    Container container = new ContainerBuilder(refContainer)
+        .setUserMetadataKeysToNotPrefixInResponse(Collections.singleton("x-amz-meta-color"))
+        .build();
+    accountService.updateAccounts(
+        Collections.singletonList(new AccountBuilder(refAccount).addOrUpdateContainer(container).build()));
+    BlobProperties properties =
+        new BlobProperties(content.length, refAccount.getName(), refAccount.getId(), container.getId(), false);
+    ReadableStreamChannel body = new ByteBufferReadableStreamChannel(ByteBuffer.wrap(content));
+    String blobId = router.putBlob(properties, userMetadata, body, new PutBlobOptionsBuilder().build())
+        .get(5, TimeUnit.SECONDS);
+    NamedBlobRecord record =
+        new NamedBlobRecord(refAccount.getName(), container.getName(), "key", blobId, Utils.Infinite_Time);
+    when(namedBlobDb.get(refAccount.getName(), container.getName(), "key", GetOption.None, false)).thenReturn(
+        CompletableFuture.completedFuture(record));
+    return "/s3/" + refAccount.getName() + "/" + container.getName() + "/key";
+  }
+
+  @Test
   public void testNotFoundMetricsFollowS3Routing() throws Exception {
     refContainer = new ContainerBuilder(refContainer).setNamedBlobMode(Container.NamedBlobMode.OPTIONAL).build();
     accountService.updateAccounts(
