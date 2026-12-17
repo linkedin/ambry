@@ -74,9 +74,9 @@ public class RestRequestMetricsTrackerTest {
 
   @Test
   public void testResponseTtfbUsesFinalHeadersAndPreservesErrorCounts() {
-    int[] statusCodes = {200, 206, 304, 400, 404, 429, 500, 503, 507, 301};
+    int[] statusCodes = {200, 206, 304, 400, 404, 429, 500, 501, 503, 507, 301};
     String[] populations = {"Successful", "Successful", "Successful", "ClientError", "ClientError", "ClientError",
-        "ServerError", "ServerError", "ServerError", ""};
+        "ServerError", "ServerError", "ServerError", "ServerError", ""};
     for (int i = 0; i < statusCodes.length; i++) {
       MetricRegistry registry = new MetricRegistry();
       RestRequestMetrics metrics = new RestRequestMetrics(getClass(), "Final", registry);

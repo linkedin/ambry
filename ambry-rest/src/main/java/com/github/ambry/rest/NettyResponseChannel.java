@@ -858,6 +858,10 @@ class NettyResponseChannel implements RestResponseChannel {
         nettyMetrics.internalServerErrorCount.inc();
         status = HttpResponseStatus.INTERNAL_SERVER_ERROR;
         break;
+      case NotImplemented:
+        nettyMetrics.notImplementedErrorCount.inc();
+        status = HttpResponseStatus.NOT_IMPLEMENTED;
+        break;
       case ServiceUnavailable:
         nettyMetrics.serviceUnavailableErrorCount.inc();
         status = HttpResponseStatus.SERVICE_UNAVAILABLE;

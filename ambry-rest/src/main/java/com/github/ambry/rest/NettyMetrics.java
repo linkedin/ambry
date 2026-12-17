@@ -131,6 +131,7 @@ public class NettyMetrics {
   public final Counter unauthorizedCount;
   public final Counter goneCount;
   public final Counter internalServerErrorCount;
+  public final Counter notImplementedErrorCount;
   // incremented when a generic internal-error 500 could not be delivered to the client because response metadata
   // (e.g. a 200) had already been committed for a streamed GET, and the request's service ID identifies it as a
   // known offline (e.g. composite router secondary/parity-check) caller. internalServerErrorCount is still
@@ -337,6 +338,8 @@ public class NettyMetrics {
     goneCount = metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "GoneCount"));
     internalServerErrorCount =
         metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "InternalServerErrorCount"));
+    notImplementedErrorCount =
+        metricRegistry.counter(MetricRegistry.name(NettyResponseChannel.class, "NotImplementedErrorCount"));
     offlineInternalServerErrorOnlyCount = metricRegistry.counter(
         MetricRegistry.name(NettyResponseChannel.class, "OfflineInternalServerErrorOnlyCount"));
     offlineServiceUnavailableOnlyCount = metricRegistry.counter(
