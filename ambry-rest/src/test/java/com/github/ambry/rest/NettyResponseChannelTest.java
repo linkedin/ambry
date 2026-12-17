@@ -556,11 +556,11 @@ public class NettyResponseChannelTest {
       try {
         assertEquals("Unexpected HTTP status code for " + expectedResponseStatus,
             expectedResponseStatus.getStatusCode(), response.status().code());
+        assertFalse("Channel not closed on the server", channel.isActive());
       } finally {
         ReferenceCountUtil.release(response);
         channel.finishAndReleaseAll();
       }
-      assertFalse("Channel not closed on the server", channel.isActive());
     }
     // check if all the ResponseStatus codes were recognized.
     String metricName = MetricRegistry.name(NettyResponseChannel.class, "UnknownResponseStatusCount");
@@ -587,11 +587,11 @@ public class NettyResponseChannelTest {
     HttpResponse response = channel.readOutbound();
     try {
       assertEquals("Unexpected response status", HttpResponseStatus.NOT_IMPLEMENTED, response.status());
+      assertFalse("Channel not closed on the server", channel.isActive());
     } finally {
       ReferenceCountUtil.release(response);
       channel.finishAndReleaseAll();
     }
-    assertFalse("Channel not closed on the server", channel.isActive());
     assertEquals("NotImplementedErrorCount should increment by 1", notImplementedBefore + 1,
         processor.getNettyMetrics().notImplementedErrorCount.getCount());
     assertEquals("InternalServerErrorCount should not increment for 501", internalServerErrorBefore,
