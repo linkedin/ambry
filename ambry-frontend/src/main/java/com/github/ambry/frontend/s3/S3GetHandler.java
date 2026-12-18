@@ -20,6 +20,7 @@ import com.github.ambry.frontend.FrontendMetrics;
 import com.github.ambry.frontend.GetBlobHandler;
 import com.github.ambry.frontend.SecurityService;
 import com.github.ambry.rest.RequestPath;
+import com.github.ambry.rest.ResponseStatus;
 import com.github.ambry.rest.RestRequest;
 import com.github.ambry.rest.RestResponseChannel;
 import com.github.ambry.rest.RestServiceErrorCode;
@@ -93,6 +94,13 @@ public class S3GetHandler extends S3BaseHandler<ReadableStreamChannel> {
     } else {
       getBlobHandler.handle(requestPath, restRequest, restResponseChannel,
           buildCallback(frontendMetrics.s3GetHandleMetrics, (r) -> {
+            // GetBlobHandler sets the metadata body length. A 304 has no body to frame.
+            RestUtils.SubResource subResource = requestPath.getSubResource();
+            if (subResource == RestUtils.SubResource.BlobInfo || subResource == RestUtils.SubResource.UserMetadata
+                || restResponseChannel.getStatus() == ResponseStatus.NotModified) {
+              callback.onCompletion(r, null);
+              return;
+            }
             // Set content-length for S3 requests since S3 java client seems to be looking for it
             long contentLength = Long.parseLong((String) restResponseChannel.getHeader(RestUtils.Headers.BLOB_SIZE));
             String contentRangeLength = RestUtils.getHeader(restRequest.getArgs(), CONTENT_RANGE_LENGTH, false);
