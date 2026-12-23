@@ -61,13 +61,8 @@ public class Metrics {
   public final Counter namedBlobDBListErrorCount;
   public final Counter namedBlobDBDeleteErrorCount;
   public final Counter namedBlobDBInsertErrorCount;
-  final Counter fenceAwarePutDeadlockCount;
-  final Counter fenceAwarePutSessionRejectedCount;
-  final Counter fenceAwarePutVersionRejectedCount;
   public final Counter namedBlobDBUpdateErrorCount;
   final Counter connectionCloseErrorCount;
-  final Counter retirementConnectionFailureCount;
-  final Counter retirementWriterBusyCount;
 
   /**
    * Constructor to create the Metrics.
@@ -133,20 +128,10 @@ public class Metrics {
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "NamedBlobDBDeleteErrorCount"));
     namedBlobDBInsertErrorCount =
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "NamedBlobDBInsertErrorCount"));
-    fenceAwarePutDeadlockCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "FenceAwarePutDeadlockCount"));
-    fenceAwarePutSessionRejectedCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "FenceAwarePutSessionRejectedCount"));
-    fenceAwarePutVersionRejectedCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "FenceAwarePutVersionRejectedCount"));
     namedBlobDBUpdateErrorCount =
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "NamedBlobDBUpdateErrorCount"));
     connectionCloseErrorCount =
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "ConnectionCloseErrorCount"));
-    retirementConnectionFailureCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementConnectionFailureCount"));
-    retirementWriterBusyCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementWriterBusyCount"));
   }
 
   /**

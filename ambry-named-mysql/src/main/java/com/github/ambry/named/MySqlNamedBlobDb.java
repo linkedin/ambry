@@ -36,22 +36,15 @@ import com.github.ambry.rest.RestServiceException;
 import com.github.ambry.utils.SystemTime;
 import com.github.ambry.utils.Time;
 import com.github.ambry.utils.Utils;
-import com.mysql.cj.conf.PropertyKey;
-import com.mysql.cj.jdbc.ConnectionImpl;
-import com.mysql.cj.jdbc.JdbcConnection;
 import com.zaxxer.hikari.HikariDataSource;
 import java.io.Closeable;
-import java.io.EOFException;
 import java.io.IOException;
-import java.net.SocketException;
-import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTransientConnectionException;
-import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -67,10 +60,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.sql.DataSource;
@@ -89,7 +80,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   private static final Logger logger = LoggerFactory.getLogger(MySqlNamedBlobDb.class);
   private static final int MAX_NUMBER_OF_VERSIONS_IN_DELETE = 1000;
   private static final int VERSION_BASE = 100000;
-  private static final int RETIREMENT_READ_TIMEOUT_MS = 5_000;
 
   private final Time time;
   private static final String MULTI_VERSION_PLACE_HOLDER = "MULTI_VERSION_PLACE_HOLDER";
@@ -120,7 +110,9 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   /**
    * Select a record that matches a blob name (lookup by primary key).
    */
-  private final String getQuery;
+  private static final String GET_QUERY =
+      String.format("SELECT %s, %s, %s, %s FROM %s WHERE %s AND %s ORDER BY %s DESC LIMIT 1", BLOB_ID, VERSION, DELETED_TS, DIGEST,
+          NAMED_BLOBS_V2, PK_MATCH, STATE_MATCH, VERSION);
 
   private final String LIST_WITH_PREFIX_SQL;
   private final String LIST_ALL_SQL;
@@ -129,14 +121,9 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
    * Attempt to insert a new mapping into the database. The 'modified_ts' column in the DB will be auto-populated on
    * the server side
    */
-  private static final String INSERT_COLUMNS =
-      String.format("INSERT INTO %s (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+  private static final String INSERT_QUERY =
+      String.format("INSERT INTO %1$s (%2$s, %3$s, %4$s, %5$s, %6$s, %7$s, %8$s, %9$s, %10$s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           NAMED_BLOBS_V2, ACCOUNT_ID, CONTAINER_ID, BLOB_NAME, BLOB_ID, DELETED_TS, VERSION, BLOB_STATE, BLOB_SIZE, DIGEST);
-  private static final String INSERT_QUERY = INSERT_COLUMNS + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
-  // Check the database fence in the INSERT itself, including for upserts that skip GET.
-  private static final String FENCE_AWARE_INSERT_QUERY = INSERT_COLUMNS + " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?"
-      + " FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM " + NAMED_BLOBS_V2 + " WHERE " + PK_MATCH
-      + " AND retirement_fenced = TRUE AND version >= ?)";
 
   /**
    * Find if there is currently a record present for a blob and acquire an exclusive lock in preparation for a delete.
@@ -195,16 +182,11 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   private final Map<String, TransactionExecutor> transactionExecutors;
   private final MySqlNamedBlobDbConfig config;
   private final Metrics metricsRecoder;
-  // Reserve one worst-case encoded request (32 MiB), including while its caller decides whether to retry.
-  private final Semaphore retirementSlot = new Semaphore(1);
 
   MySqlNamedBlobDb(AccountService accountService, MySqlNamedBlobDbConfig config, DataSourceFactory dataSourceFactory,
       String localDatacenter, Metrics metricRecorder, Time time) {
     this.accountService = accountService;
     this.config = config;
-    this.getQuery = String.format("SELECT %s, %s, %s, %s%s FROM %s WHERE %s AND %s ORDER BY %s DESC LIMIT 1",
-        BLOB_ID, VERSION, DELETED_TS, DIGEST, config.honorRetirementFence ? ", retirement_fenced" : "",
-        NAMED_BLOBS_V2, PK_MATCH, STATE_MATCH, VERSION);
     this.LIST_WITH_PREFIX_SQL = getListWithPrefixSQLStatement(config);
     this.LIST_ALL_SQL = getListAllSQLStatement(config);
     this.localDatacenter = localDatacenter;
@@ -251,7 +233,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + "     AND blob_name LIKE ? " // 3
             + "     AND blob_name >= ? " // 4
             + "     AND (deleted_ts IS NULL OR deleted_ts > %2$s) "
-            + (config.honorRetirementFence ? " AND retirement_fenced = FALSE " : "")
             + " ), "
             + " BlobsMaxVersion AS ( "
             + "   SELECT blob_name, MAX(version) as version "
@@ -272,9 +253,14 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + " LIMIT ?", STATE_MATCH, CURRENT_TIME); // 9
         // @formatter:on
       case 3:
-      case 4:
-        // MAX includes every READY version; only the winning row is tested for expiry or retirement.
-        // The correlated lookup allows LIMIT to stop the PK scan without materializing the entire prefix range.
+        /**
+         * List named-blobs query, given a prefix.
+         * This query uses a subquery to get the max version of a given blob name.
+         * 1. The subquery returns the max version whose blob_state is ready, even if it's deleted.
+         * 2. The outer query select goes through all the (blob_name, version) combination and only returns the one when
+         *    version is the max version from the subquery and not deleted.
+         * This list sql statement uses subquery instead of CTE and inner join so it should be more efficient.
+         */
         // @formatter:off
         return String.format(""
             + "SELECT candidate.blob_name, candidate.blob_id, candidate.version, candidate.deleted_ts, candidate.blob_size, candidate.modified_ts "
@@ -285,7 +271,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + "    AND candidate.blob_name LIKE ? "
             + "    AND candidate.blob_name >= ? "
             + "    AND (candidate.deleted_ts IS NULL OR candidate.deleted_ts > %2$s) "
-            + (config.honorRetirementFence ? " AND candidate.retirement_fenced = FALSE " : "")
             + "    AND candidate.version = ( "
             + "        SELECT MAX(latest.version) "
             + "        FROM named_blobs_v2 latest "
@@ -294,7 +279,49 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + "            AND latest.blob_name = candidate.blob_name "
             + "            AND latest.%1$s"
             + "    ) "
-            + (config.listNamedBlobsSQLOption == 4 || config.honorRetirementFence ? "ORDER BY candidate.blob_name " : "")
+            + "LIMIT ?", STATE_MATCH, CURRENT_TIME);
+      // @formatter:on
+      case 4:
+        /**
+         * List named-blobs query, given a prefix.
+         * Correlated-subquery form (same shape as option 3) with an explicit ORDER BY. The prior option-4
+         * form used MAX(version) OVER (PARTITION BY blob_name); that window plan buffers/materializes the
+         * ENTIRE prefix range (Sort -> Window-with-buffering -> Materialize) before LIMIT can apply, so its
+         * cost is O(container) regardless of page size. On large containers this ran for many seconds and
+         * was connection-killed by the EI watchdog at ~6s. This correlated form early-terminates: the PK
+         * (account_id, container_id, blob_name, version) range scan walks blob_name in order, probes an
+         * indexed MAX(version) per candidate, and LIMIT stops after one page -> O(page).
+         *
+         * Correctness invariant — same as options 2 and 3:
+         * 1. The subquery MAX(version) is computed over all blob_state=READY rows for a given blob_name,
+         *    INCLUDING rows with a non-null deleted_ts.
+         * 2. The deleted_ts predicate is applied on the OUTER select, so if the latest READY version of a
+         *    blob has expired or been soft-deleted the blob is hidden entirely; we never surface a stale
+         *    older version.
+         *
+         * ORDER BY candidate.blob_name makes pagination deterministic. Because the PK range scan already
+         * yields blob_name in order, the optimizer satisfies it without an extra Sort. Binds SEVEN
+         * parameters — keep constructListQueryWithPrefixV4 in lockstep.
+         */
+        // @formatter:off
+        return String.format(""
+            + "SELECT candidate.blob_name, candidate.blob_id, candidate.version, candidate.deleted_ts, candidate.blob_size, candidate.modified_ts "
+            + "FROM named_blobs_v2 candidate "
+            + "WHERE candidate.account_id = ? "
+            + "    AND candidate.container_id = ? "
+            + "    AND candidate.%1$s"
+            + "    AND candidate.blob_name LIKE ? "
+            + "    AND candidate.blob_name >= ? "
+            + "    AND (candidate.deleted_ts IS NULL OR candidate.deleted_ts > %2$s) "
+            + "    AND candidate.version = ( "
+            + "        SELECT MAX(latest.version) "
+            + "        FROM named_blobs_v2 latest "
+            + "        WHERE latest.account_id = ? "
+            + "            AND latest.container_id = ? "
+            + "            AND latest.blob_name = candidate.blob_name "
+            + "            AND latest.%1$s"
+            + "    ) "
+            + "ORDER BY candidate.blob_name "
             + "LIMIT ?", STATE_MATCH, CURRENT_TIME);
         // @formatter:on
       default:
@@ -336,14 +363,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + "(SELECT account_id, container_id, blob_name, max(version) as version "
             + "FROM named_blobs_v2 "
             + "WHERE (account_id, container_id) = (?, ?) AND %1$s "
-            // A fenced version must participate in MAX even after its timestamp elapses, or an older row can win.
-            + "  AND (deleted_ts IS NULL OR deleted_ts>%2$S"
-            + (config.honorRetirementFence ? " OR retirement_fenced = TRUE" : "")
-            + ") "
+            + "  AND (deleted_ts IS NULL OR deleted_ts>%2$S) "
             + "        GROUP BY account_id, container_id, blob_name) t2 "
             + "ON (t1.account_id,t1.container_id,t1.blob_name,t1.version) = (t2.account_id,t2.container_id,t2.blob_name,t2.version) "
             + "WHERE "
-            + (config.honorRetirementFence ? "t1.retirement_fenced = FALSE AND " : "")
             + "  CASE "
             + "     WHEN ? IS NOT NULL THEN t1.blob_name >= ? "
             + "     ELSE 1 "
@@ -376,7 +399,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             + "    AND candidate.%1$s " // blob_state = x
             + "    AND ( ? IS NULL OR candidate.blob_name >= ? ) " // 3, 4 (pageToken twice)
             + "    AND (candidate.deleted_ts IS NULL OR candidate.deleted_ts > %2$s) "
-            + (config.honorRetirementFence ? " AND candidate.retirement_fenced = FALSE " : "")
             + "    AND candidate.version = ( "
             + "        SELECT MAX(latest.version) "
             + "        FROM named_blobs_v2 latest "
@@ -434,9 +456,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           // Do upsert when it's using new table and 'x-ambry-named-upsert' header is not set to false (default is true)
           logger.trace("NamedBlobPutInfo: accountId='{}', containerId='{}', blobName='{}', isUpsert='{}'", accountId,
               containerId, record.getBlobName(), isUpsert);
-          if (config.honorRetirementFence) {
-            requireFenceAwarePutSession(connection);
-          }
           if (!isUpsert) {
             NamedBlobRecord recordCurrent = null;
             try {
@@ -456,7 +475,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
                   record.getContainerName(), record.getBlobName());
             }
           }
-          PutResult putResult = run_put_v2(record, state, accountId, containerId, connection, isUpsert);
+          PutResult putResult = run_put_v2(record, state, accountId, containerId, connection);
           metricsRecoder.namedBlobPutTimeInMs.update(this.time.milliseconds() - startTime);
           return putResult;
         }, null, this.metricsRecoder.namedBlobDBInsertErrorCount);
@@ -472,94 +491,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           metricsRecoder.namedTtlupdateTimeInMs.update(this.time.milliseconds() - startTime);
           return result;
         }, null, this.metricsRecoder.namedBlobDBUpdateErrorCount);
-  }
-
-  /**
-   * Admit and prepare one exact intent. The supplier must defer fetching descriptors until invoked. This blocks,
-   * as do the returned handle's methods; callers must run it off the event loop and close the handle on all paths.
-   */
-  Retirement prepareRetirement(String accountName, String containerName, String blobName,
-      Supplier<Map<Long, NamedBlobManifestStore.PendingVersion>> pendingVersions) throws RestServiceException,
-      SQLException {
-    if (config.enableHardDelete) {
-      throw new UnsupportedOperationException("Manifest retirement requires named soft delete");
-    }
-    TransactionExecutor writer = transactionExecutors.get(localDatacenter);
-    if (writer == null || writer.executor.isShutdown()) {
-      throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
-    }
-    Account account = accountService.getAccountByName(accountName);
-    if (account == null) {
-      throw new RestServiceException("Account not found: " + accountName, RestServiceErrorCode.NotFound);
-    }
-    Container container = account.getContainerByName(containerName);
-    if (container == null) {
-      throw new RestServiceException("Container not found: " + containerName, RestServiceErrorCode.NotFound);
-    }
-    if (!retirementSlot.tryAcquire()) {
-      metricsRecoder.retirementWriterBusyCount.inc();
-      throw new RestServiceException("Named retirement already in progress", RestServiceErrorCode.ServiceUnavailable);
-    }
-    boolean prepared = false;
-    try {
-      Retirement retirement = new Retirement(writer,
-          NamedBlobManifestStore.prepare(account.getId(), container.getId(), blobName, pendingVersions.get()));
-      prepared = true;
-      return retirement;
-    } finally {
-      if (!prepared) {
-        retirementSlot.release();
-      }
-    }
-  }
-
-  /** Owns the admission slot and the encoded bytes until close. Never queues a payload. */
-  final class Retirement implements AutoCloseable {
-    private final TransactionExecutor writer;
-    private NamedBlobManifestStore.PreparedRetirement prepared;
-
-    private Retirement(TransactionExecutor writer, NamedBlobManifestStore.PreparedRetirement prepared) {
-      this.writer = writer;
-      this.prepared = prepared;
-    }
-
-    synchronized void publish() throws Exception {
-      run(connection -> {
-        NamedBlobManifestStore.retire(connection, prepared);
-        return null;
-      });
-    }
-
-    /** A negative result means "not observed"; only a positive exact receipt confirms publication. */
-    synchronized boolean isPublished() throws Exception {
-      return run(connection -> NamedBlobManifestStore.matchesReceipt(connection, prepared));
-    }
-
-    private <T> T run(TransactionGeneric<T> transaction) throws Exception {
-      if (prepared == null) {
-        throw new IllegalStateException("Named retirement is closed");
-      }
-      if (writer.executor.isShutdown()) {
-        throw new RestServiceException("Named retirement writer is unavailable", RestServiceErrorCode.ServiceUnavailable);
-      }
-      try {
-        return writer.runRetirementTransaction(transaction);
-      } catch (Exception | Error e) {
-        writer.recordConnectionFailure(e, true);
-        if (e instanceof SQLException) {
-          metricsRecoder.namedBlobDBDeleteErrorCount.inc();
-        }
-        throw e;
-      }
-    }
-
-    @Override
-    public synchronized void close() {
-      if (prepared != null) {
-        prepared = null;
-        retirementSlot.release();
-      }
-    }
   }
 
   @Override
@@ -789,7 +720,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     /**
      * Whether the given throwable represents a JDBC connection failure (vs. any other SQL error).
      *
-     * <p>Positive signals include:
+     * <p>Three independent positive signals, all spec-defined as connection-class:
      * <ol>
      *   <li>{@link SQLNonTransientConnectionException} — JDBC's non-transient connection-failure
      *       subclass; MySQL {@code CommunicationsException} extends this.</li>
@@ -800,11 +731,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
      * </ol>
      *
      * <p>The walk includes causes, chained SQL exceptions and suppressed cleanup failures.
-     * For retirement only, also recognize socket failures wrapped in a generic SQLException.
      * SQLSTATE "40*" (transaction rollback), "57*" (operator intervention), and other
      * adjacent classes are intentionally NOT counted — those are not connection failures.
      */
-    private static boolean isConnectionFailure(Throwable t, boolean retirement) {
+    private static boolean isConnectionFailure(Throwable t) {
       if (t == null) {
         return false;
       }
@@ -816,9 +746,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
         if (!seen.add(cur)) {
           continue;
         }
-        if (cur instanceof SQLNonTransientConnectionException || cur instanceof SQLTransientConnectionException
-            || (retirement && (cur instanceof SocketTimeoutException || cur instanceof SocketException
-            || cur instanceof EOFException))) {
+        if (cur instanceof SQLNonTransientConnectionException || cur instanceof SQLTransientConnectionException) {
           return true;
         }
         if (cur instanceof SQLException) {
@@ -846,12 +774,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           connection -> transaction.run(container.getParentAccountId(), container.getId(), connection), callback);
     }
 
-    private void recordConnectionFailure(Throwable failure, boolean retirement) {
-      if (isConnectionFailure(failure, retirement)) {
-        (retirement ? metrics.retirementConnectionFailureCount : connectionFailureCount).inc();
-      }
-    }
-
     <T> void executeTransactionGeneric(boolean autoCommit, TransactionGeneric<T> transaction, Callback<T> callback) {
       final long enqueueTimeMs = System.currentTimeMillis();
       try {
@@ -859,9 +781,11 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           enqueueWaitTimeInMs.update(System.currentTimeMillis() - enqueueTimeMs);
           T result;
           try {
-            result = runTransaction(autoCommit ? TransactionMode.AUTOCOMMIT : TransactionMode.EXPLICIT, transaction);
+            result = runTransaction(autoCommit, transaction);
           } catch (Exception | Error e) {
-            recordConnectionFailure(e, false);
+            if (isConnectionFailure(e)) {
+              connectionFailureCount.inc();
+            }
             callback.onCompletion(null, e instanceof Exception ? (Exception) e : new IllegalStateException(e));
             return;
           }
@@ -872,64 +796,18 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       }
     }
 
-    private enum TransactionMode {
-      AUTOCOMMIT, EXPLICIT, RETIREMENT
-    }
-
-    private <T> T runRetirementTransaction(TransactionGeneric<T> transaction) throws Exception {
-      return runTransaction(TransactionMode.RETIREMENT, transaction);
-    }
-
-    private <T> T runTransaction(TransactionMode mode, TransactionGeneric<T> transaction) throws Exception {
-      boolean autoCommit = mode == TransactionMode.AUTOCOMMIT;
-      boolean retirement = mode == TransactionMode.RETIREMENT;
+    private <T> T runTransaction(boolean autoCommit, TransactionGeneric<T> transaction) throws Exception {
       Connection connection = dataSource.getConnection();
-      int timeoutToRestore = -1;
-      if (retirement) {
-        try {
-          JdbcConnection driver = requireFixedRetirementSession(connection);
-          int originalTimeout = connection.getNetworkTimeout();
-          if (originalTimeout == 0 || originalTimeout > RETIREMENT_READ_TIMEOUT_MS) {
-            connection.setNetworkTimeout(Runnable::run, RETIREMENT_READ_TIMEOUT_MS);
-            timeoutToRestore = originalTimeout;
-          }
-          requireIdleRetirementSession(connection, driver);
-        } catch (Exception | Error failure) {
-          // This connection may contain someone else's transaction. Do not reset autocommit.
-          discardConnection(connection, failure);
-          throw failure;
-        }
-      }
       final T result;
       try {
         if (!autoCommit) {
           connection.setAutoCommit(false);
         }
-        if (retirement) {
-          try (Statement check = connection.createStatement();
-              ResultSet settings = check.executeQuery("SELECT @@session.autocommit")) {
-            if (!settings.next() || settings.getBoolean(1)) {
-              throw new SQLException("Named retirement could not disable autocommit");
-            }
-          }
-          // A per-transaction override is not visible in @@session.transaction_isolation.
-          try (Statement statement = connection.createStatement()) {
-            statement.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-          }
-        }
         result = transaction.run(connection);
         if (!autoCommit) {
           connection.commit();
         }
-      } catch (RejectedPutSession failure) {
-        // Never reset or recycle an unknown transaction. Closing normally may return its snapshot to a reader.
-        discardConnection(connection, failure);
-        throw failure;
       } catch (Exception | Error failure) {
-        if (retirement && isConnectionFailure(failure, true)) {
-          discardConnection(connection, failure);
-          throw failure;
-        }
         if (!autoCommit) {
           try {
             connection.rollback();
@@ -942,56 +820,31 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             throw failure;
           }
         }
-        returnConnection(connection, mode, timeoutToRestore, failure);
+        returnConnection(connection, autoCommit, failure);
         throw failure;
       }
-      returnConnection(connection, mode, timeoutToRestore, null);
+      returnConnection(connection, autoCommit, null);
       return result;
     }
 
-    private static JdbcConnection requireFixedRetirementSession(Connection connection) throws SQLException {
-      JdbcConnection driver = connection.unwrap(JdbcConnection.class);
-      if (!(driver instanceof ConnectionImpl) || driver.isProxySet()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnect).getValue()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnectForPools).getValue()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.reconnectAtTxEnd).getValue()) {
-        throw new SQLException("Named retirement requires a fixed physical MySQL session");
-      }
-      return driver;
-    }
-
-    private static void requireIdleRetirementSession(Connection connection, JdbcConnection driver) throws SQLException {
-      try (Statement check = connection.createStatement()) {
-        check.setFetchSize(0);
-        try (ResultSet settings = check.executeQuery("SELECT @@session.autocommit, @@session.transaction_isolation")) {
-          if (!settings.next() || !settings.getBoolean(1) || !"REPEATABLE-READ".equals(settings.getString(2))
-              || driver.getSession().getServerSession().inTransactionOnServer()) {
-            throw new SQLException("Named retirement requires an idle autocommit REPEATABLE READ session");
-          }
-        }
-      }
-    }
-
-    private void returnConnection(Connection connection, TransactionMode mode, int timeoutToRestore,
-        Throwable operationFailure) {
+    private void returnConnection(Connection connection, boolean autoCommit, Throwable operationFailure) {
       try {
-        try {
-          if (mode != TransactionMode.AUTOCOMMIT) {
+        if (!autoCommit) {
+          try {
             connection.setAutoCommit(true);
+          } catch (Exception | Error resetFailure) {
+            // Hikari can recycle a connection even when a reset inside close() fails.
+            discardConnection(connection, resetFailure);
+            throw resetFailure;
           }
-          if (timeoutToRestore >= 0) {
-            connection.setNetworkTimeout(Runnable::run, timeoutToRestore);
-          }
-        } catch (Exception | Error resetFailure) {
-          // Hikari can recycle a connection even when a reset inside close() fails.
-          discardConnection(connection, resetFailure);
-          throw resetFailure;
         }
         connection.close();
       } catch (Exception | Error cleanupFailure) {
         metrics.connectionCloseErrorCount.inc();
         if (operationFailure == null) {
-          recordConnectionFailure(cleanupFailure, mode == TransactionMode.RETIREMENT);
+          if (isConnectionFailure(cleanupFailure)) {
+            connectionFailureCount.inc();
+          }
         } else if (operationFailure != cleanupFailure) {
           operationFailure.addSuppressed(cleanupFailure);
         }
@@ -1007,8 +860,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
           connection.abort(Runnable::run);
         }
       } catch (Exception | Error discardFailure) {
-        metrics.connectionCloseErrorCount.inc();
-        logger.error("Failed to discard a named blob DB connection in {}", datacenter, discardFailure);
         if (failure != discardFailure) {
           failure.addSuppressed(discardFailure);
         }
@@ -1067,7 +918,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   private NamedBlobRecord run_get_v2(String accountName, String containerName, String blobName, GetOption option,
       short accountId, short containerId, Connection connection) throws Exception {
     String query = "";
-    try (PreparedStatement statement = connection.prepareStatement(getQuery)) {
+    try (PreparedStatement statement = connection.prepareStatement(GET_QUERY)) {
       statement.setInt(1, accountId);
       statement.setInt(2, containerId);
       statement.setString(3, blobName);
@@ -1083,11 +934,6 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
         long version = resultSet.getLong(2);
         Timestamp deletionTime = resultSet.getTimestamp(3);
         String digest = resultSet.getString(4);
-        if (config.honorRetirementFence && resultSet.getBoolean(5)
-            && option != GetOption.Include_Deleted_Blobs && option != GetOption.Include_All) {
-          throw buildException("GET: Named version is retired", RestServiceErrorCode.Deleted, accountName,
-              containerName, blobName);
-        }
         long currentTime = this.time.milliseconds();
         if (compareTimestamp(deletionTime, currentTime) <= 0 && !includeDeletedOrExpiredOptions.contains(option)) {
           throw buildException("GET: Blob is not available due to it is deleted or expired",
@@ -1129,8 +975,10 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
             constructListQueryWithPrefixV2(statement, accountId, containerId, blobNamePrefix, pageToken, maxKeysValue);
             break;
           case 3:
+            constructListQueryWithPrefixV3(statement, accountId, containerId, blobNamePrefix, pageToken, maxKeysValue);
+            break;
           case 4:
-            constructCorrelatedPrefixQuery(statement, accountId, containerId, blobNamePrefix, pageToken, maxKeysValue);
+            constructListQueryWithPrefixV4(statement, accountId, containerId, blobNamePrefix, pageToken, maxKeysValue);
             break;
           default:
             throw new IllegalStateException(
@@ -1240,7 +1088,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
   }
 
   /**
-   * Construct the correlated prefix LIST for SQL options 3 and 4.
+   * Construct a list query statement with prefix when {@link MySqlNamedBlobDbConfig#listNamedBlobsSQLOption} is 3
    * @param statement The {@link PreparedStatement} to set the parameters on.
    * @param accountId The account id
    * @param containerId The container id
@@ -1249,7 +1097,7 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
    * @param maxKeysValue The max key to return
    * @throws SQLException
    */
-  private void constructCorrelatedPrefixQuery(PreparedStatement statement, short accountId, short containerId,
+  private void constructListQueryWithPrefixV3(PreparedStatement statement, short accountId, short containerId,
       String blobNamePrefix, String pageToken, int maxKeysValue) throws SQLException {
     statement.setInt(1, accountId);
     statement.setInt(2, containerId);
@@ -1260,56 +1108,36 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
     statement.setInt(7, maxKeysValue + 1);
   }
 
-  private static final class RejectedPutSession extends RestServiceException {
-    RejectedPutSession(String message, Throwable cause) {
-      super(message, cause, RestServiceErrorCode.ServiceUnavailable);
-    }
-  }
-
-  private void requireFenceAwarePutSession(Connection connection) throws RejectedPutSession {
-    try {
-      // Inspect the actual Connector/J delegate, not the URL or a multi-host proxy's currently selected host.
-      JdbcConnection driver = connection.unwrap(JdbcConnection.class);
-      if (!(driver instanceof ConnectionImpl) || driver.isProxySet()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnect).getValue()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.autoReconnectForPools).getValue()
-          || driver.getPropertySet().getBooleanProperty(PropertyKey.reconnectAtTxEnd).getValue()) {
-        throw rejectPutSession("PUT: Fence-aware insert requires a fixed physical MySQL session", null);
-      }
-      // JDBC getters can be cached; read the state that governs the insert's locks.
-      try (Statement check = connection.createStatement()) {
-        check.setFetchSize(0);
-        try (ResultSet settings = check.executeQuery("SELECT @@session.autocommit, @@session.transaction_isolation")) {
-          if (!settings.next()) {
-            throw new SQLException("MySQL did not return the writer session settings");
-          }
-          if (!settings.getBoolean(1) || !"REPEATABLE-READ".equals(settings.getString(2))) {
-            throw rejectPutSession("PUT: Fence-aware insert requires autocommit and REPEATABLE READ", null);
-          }
-          // START TRANSACTION leaves autocommit on. Read this response's status before cleanup can clear it.
-          if (driver.getSession().getServerSession().inTransactionOnServer()) {
-            throw rejectPutSession("PUT: Fence-aware insert cannot use an active transaction", null);
-          }
-        }
-      }
-    } catch (SQLException e) {
-      metricsRecoder.namedBlobDBInsertErrorCount.inc();
-      throw rejectPutSession("PUT: Could not verify the writer session", e);
-    }
-  }
-
-  private RejectedPutSession rejectPutSession(String reason, Throwable cause) {
-    metricsRecoder.fenceAwarePutSessionRejectedCount.inc();
-    logger.warn(reason, cause);
-    return new RejectedPutSession(reason, cause);
+  /**
+   * Construct a list query statement with prefix when {@link MySqlNamedBlobDbConfig#listNamedBlobsSQLOption} is 4.
+   * Option 4 now uses a correlated subquery (see {@link #getListWithPrefixSQLStatement}) and binds seven
+   * parameters: (account_id, container_id, blob_name LIKE prefix%, blob_name >= cursor, account_id,
+   * container_id, LIMIT). Params 5 and 6 feed the inner MAX(version) subquery. Identical to
+   * {@link #constructListQueryWithPrefixV3}.
+   * @param statement The {@link PreparedStatement} to set the parameters on.
+   * @param accountId The account id
+   * @param containerId The container id
+   * @param blobNamePrefix The blobname prefix
+   * @param pageToken The page token
+   * @param maxKeysValue The max key to return
+   * @throws SQLException
+   */
+  private void constructListQueryWithPrefixV4(PreparedStatement statement, short accountId, short containerId,
+      String blobNamePrefix, String pageToken, int maxKeysValue) throws SQLException {
+    statement.setInt(1, accountId);
+    statement.setInt(2, containerId);
+    statement.setString(3, blobNamePrefix + "%");
+    statement.setString(4, pageToken != null ? pageToken : blobNamePrefix);
+    statement.setInt(5, accountId);
+    statement.setInt(6, containerId);
+    statement.setInt(7, maxKeysValue + 1);
   }
 
   private PutResult run_put_v2(NamedBlobRecord record, NamedBlobState state, short accountId, short containerId,
-      Connection connection, boolean isUpsert) throws Exception {
+      Connection connection) throws Exception {
     String query = "";
     NamedBlobRecord updatedRecord;
-    try (PreparedStatement statement =
-        connection.prepareStatement(config.honorRetirementFence ? FENCE_AWARE_INSERT_QUERY : INSERT_QUERY)) {
+    try (PreparedStatement statement = connection.prepareStatement(INSERT_QUERY)) {
       statement.setInt(1, accountId);
       statement.setInt(2, containerId);
       statement.setString(3, record.getBlobName());
@@ -1325,44 +1153,12 @@ public class MySqlNamedBlobDb implements NamedBlobDb {
       statement.setInt(7, state.ordinal());
       statement.setLong(8, record.getBlobSize());
       statement.setString(9, record.getDigest());
-      if (config.honorRetirementFence) {
-        statement.setInt(10, accountId);
-        statement.setInt(11, containerId);
-        statement.setString(12, record.getBlobName());
-        statement.setLong(13, newVersion);
-      }
       updatedRecord = new NamedBlobRecord(record.getAccountName(), record.getContainerName(), record.getBlobName(),
           record.getBlobId(), record.getExpirationTimeMs(), newVersion);
       query = statement.toString();
       logger.debug("Putting blob name in MySql. Query {}", query);
       metricsRecoder.namedBlobInsertRate.mark();
-      int inserted;
-      for (int attempt = 0; ; attempt++) {
-        try {
-          inserted = statement.executeUpdate();
-          break;
-        } catch (SQLException e) {
-          if (!config.honorRetirementFence || e.getErrorCode() != 1213 || !"40001".equals(e.getSQLState())) {
-            throw e;
-          }
-          metricsRecoder.fenceAwarePutDeadlockCount.inc();
-          // Reuse the bound version and fence predicate only after a confirmed rollback. A create-only PUT
-          // must not replay its INSERT on the strength of a now-stale existence check.
-          if (isUpsert && attempt == 0) {
-            continue;
-          }
-          metricsRecoder.namedBlobDBInsertErrorCount.inc();
-          logger.warn("MySQL rolled back a fence-aware PUT (1213/40001)", e);
-          throw new RestServiceException("PUT: InnoDB rolled back a deadlocked insert", e,
-              RestServiceErrorCode.ServiceUnavailable);
-        }
-      }
-      if (inserted == 0 && config.honorRetirementFence) {
-        metricsRecoder.fenceAwarePutVersionRejectedCount.inc();
-        throw buildException("PUT: Version must be newer than the retirement fence",
-            RestServiceErrorCode.ServiceUnavailable, record.getAccountName(), record.getContainerName(),
-            record.getBlobName());
-      }
+      statement.executeUpdate();
     } catch (SQLException e) {
       logger.error("Failed to execute query {}, {}", query, e.getMessage());
       throw e;
