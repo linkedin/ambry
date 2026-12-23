@@ -6,12 +6,12 @@ package com.github.ambry.named;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.List;
 import javax.sql.DataSource;
 import org.junit.Test;
-import com.github.ambry.commons.BlobId;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -38,30 +38,30 @@ public class NamedBlobManifestStoreTest {
   }
 
   @Test
-  public void testPublicationRejectsNullVersion() throws SQLException {
-    try {
-      NamedBlobManifestStore.prepare((short) 17, (short) 4, "name",
-          Collections.singletonMap(null, new NamedBlobManifestStore.PendingVersion(mock(BlobId.class), 1,
-              Collections.<BlobId>emptyList().iterator())));
-      fail("Accepted a null version");
-    } catch (IllegalArgumentException expected) {
-      assertEquals("Invalid pending manifest versions", expected.getMessage());
+  public void testPublicationUsesADistinctOrderIndependentSet() {
+    assertEquals(Arrays.asList(1L, 2L), NamedBlobManifestStore.canonicalVersions(Arrays.asList(2L, 1L)));
+    for (List<Long> invalid : Arrays.asList(Arrays.asList(1L, 1L), Collections.<Long>singletonList(null),
+        Collections.<Long>emptyList())) {
+      try {
+        NamedBlobManifestStore.canonicalVersions(invalid);
+        fail("Invalid publication set accepted: " + invalid);
+      } catch (IllegalArgumentException expected) {
+        // Reject before acquiring database locks.
+      }
     }
   }
 
   @Test
-  public void testPublicationRejectsMoreThanTheDeclaredVersionCap() throws SQLException {
-    Map<Long, NamedBlobManifestStore.PendingVersion> tooMany = new LinkedHashMap<>();
-    BlobId root = mock(BlobId.class);
+  public void testPublicationRejectsMoreThanTheDeclaredVersionCap() {
+    List<Long> tooMany = new ArrayList<>();
     for (long version = 1; version <= 33; version++) {
-      tooMany.put(version, new NamedBlobManifestStore.PendingVersion(root, 1, Collections.<BlobId>emptyList().iterator()));
+      tooMany.add(version);
     }
     try {
-      NamedBlobManifestStore.prepare((short) 17, (short) 4, "name", tooMany);
+      NamedBlobManifestStore.checkManifestCount(tooMany);
       fail("More than the declared cap of distinct named versions was accepted in one publication");
     } catch (IllegalArgumentException expected) {
       assertEquals("Invalid number of manifests", expected.getMessage());
     }
-    verifyNoInteractions(root);
   }
 }

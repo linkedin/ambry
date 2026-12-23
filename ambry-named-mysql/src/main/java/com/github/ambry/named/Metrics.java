@@ -66,8 +66,6 @@ public class Metrics {
   final Counter fenceAwarePutVersionRejectedCount;
   public final Counter namedBlobDBUpdateErrorCount;
   final Counter connectionCloseErrorCount;
-  final Counter retirementConnectionFailureCount;
-  final Counter retirementWriterBusyCount;
 
   /**
    * Constructor to create the Metrics.
@@ -143,10 +141,6 @@ public class Metrics {
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "NamedBlobDBUpdateErrorCount"));
     connectionCloseErrorCount =
         metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "ConnectionCloseErrorCount"));
-    retirementConnectionFailureCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementConnectionFailureCount"));
-    retirementWriterBusyCount =
-        metricRegistry.counter(MetricRegistry.name(MySqlNamedBlobDb.class, prefix + "RetirementWriterBusyCount"));
   }
 
   /**
